@@ -1,100 +1,131 @@
-/** Bounded, best-effort draft work for the opted-in foreground chat. Never writes story memory. */
-export function createAutoDraftQueue({ extract, isCurrent, update, limit = 8 }) {
-    const records = new Map();
-    const seen = new Set();
+/**
+ * Foreground provider runner for a server-side durable draft queue. The server owns leases, quotas,
+ * candidate state and deduplication. Neither browser nor queue publishes a story event by itself.
+ */
+export function createAutoDraftQueue({ extract, context, request, active, update, onError, limit = 8 }) {
+    const pending = new Map();
     let running;
-    let scheduled = false;
+    let epoch = 0;
+    let revision = 0;
+    let exportTimer;
+    let workTimer;
 
-    function rows() {
-        return [...records.values()];
+    function valid(view, item) {
+        return Boolean(view && view.key === item.key && view.anchors[item.index] === item.anchor && view.current());
+    }
+
+    function showError(error, stamp) {
+        if (epoch === stamp) onError(error.message || 'Draft service unavailable.');
     }
 
     function refresh() {
-        for (const [id, entry] of records) {
-            if (!isCurrent(entry.source)) {
-                records.delete(id);
-                if (running?.entry === entry) running.controller.abort();
-            }
-        }
-        update(rows());
+        // A burst of message events should coalesce to one hash pass and list request.
+        if (exportTimer !== undefined) clearTimeout(exportTimer);
+        exportTimer = setTimeout(() => {
+            exportTimer = undefined;
+            void load();
+        }, 25);
     }
 
-    function schedule() {
-        if (scheduled || running) return;
-        scheduled = true;
-        setTimeout(pump, 0);
+    async function load() {
+        const stamp = epoch;
+        const ticket = ++revision;
+        try {
+            const view = await context();
+            if (!view || stamp !== epoch || ticket !== revision || !view.current()) return;
+            if (running?.item && !valid(view, running.item)) running.controller.abort();
+            for (const [k, item] of pending) if (!valid(view, item)) pending.delete(k);
+            const { drafts } = await request({ scope: view.scope, anchors: view.anchors, action: 'list' });
+            if (stamp === epoch && ticket === revision && view.current()) update(drafts);
+        } catch (error) {
+            showError(error, stamp);
+        }
+    }
+
+    function start() {
+        if (running || !pending.size || workTimer !== undefined) return;
+        workTimer = setTimeout(() => {
+            workTimer = undefined;
+            void pump();
+        }, 0);
     }
 
     async function pump() {
-        scheduled = false;
-        if (running) return;
-        refresh();
-        const entry = rows().find(row => row.state === 'pending');
-        if (!entry) return;
+        if (running || !pending.size || !active()) return;
+        const item = pending.values().next().value;
+        pending.delete(item.anchor);
+        const stamp = epoch;
         const controller = new AbortController();
-        const job = { entry, controller };
+        const job = { item, controller };
         running = job;
-        entry.state = 'running';
-        update(rows());
         try {
-            const items = await extract(entry.source.excerpt, { signal: controller.signal });
-            if (!controller.signal.aborted && isCurrent(entry.source)) {
-                entry.state = items.length ? 'ready' : 'empty';
-                entry.items = items;
+            const view = await context();
+            if (!valid(view, item) || !active() || stamp !== epoch) return;
+            const excerpt = view.excerpt(item.index);
+            if (!excerpt) return;
+            const action = item.id ? { action: 'retry', id: item.id }
+                : { action: 'reserve', index: item.index, anchor: item.anchor };
+            const { draft, acquired } = await request({ scope: view.scope, anchors: view.anchors, ...action });
+            if (!acquired || !draft?.lease) return;
+            refresh();
+            let result;
+            try {
+                // Never issue a new provider request if the chat changed during reservation.
+                const accepted = await context();
+                if (stamp !== epoch || !active() || !valid(accepted, item) || controller.signal.aborted) return;
+                const candidates = await extract(excerpt, { signal: controller.signal });
+                result = { action: 'complete', candidates };
+            } catch {
+                result = { action: 'fail' };
             }
-        } catch {
-            if (!controller.signal.aborted && isCurrent(entry.source)) entry.state = 'failed';
+            if (stamp !== epoch || controller.signal.aborted) return;
+            const latest = await context();
+            if (!valid(latest, item)) return;
+            await request({ scope: latest.scope, anchors: latest.anchors, id: draft.id, lease: draft.lease, ...result });
+        } catch (error) {
+            showError(error, stamp);
         } finally {
             if (running === job) running = undefined;
-            refresh();
-            scheduleIfPending();
+            if (stamp === epoch) refresh();
+            if (active()) start();
         }
     }
 
-    function scheduleIfPending() {
-        if (rows().some(row => row.state === 'pending')) schedule();
+    function enqueue(item) {
+        if (!active() || pending.has(item.anchor) || (running?.item.anchor === item.anchor && running.item.key === item.key) || pending.size >= limit) return false;
+        pending.set(item.anchor, item);
+        start();
+        return true;
     }
 
-    function offer(source) {
-        refresh();
-        if (!isCurrent(source) || seen.has(source.id)) return false;
-        if (records.size >= limit) {
-            const oldest = rows().find(row => !['running', 'pending'].includes(row.state));
-            if (!oldest) return false;
-            records.delete(oldest.source.id);
+    async function change(action, fields) {
+        const stamp = epoch;
+        try {
+            const view = await context();
+            if (!view || stamp !== epoch || !view.current()) return;
+            await request({ scope: view.scope, anchors: view.anchors, action, ...fields });
+            if (stamp === epoch) refresh();
+        } catch (error) {
+            showError(error, stamp);
         }
-        seen.add(source.id);
-        // Single foreground session, at most 2,048 turns; allow old ids to age out after edits.
-        if (seen.size > 4096) seen.delete(seen.values().next().value);
-        records.set(source.id, { source, state: 'pending' });
-        update(rows());
-        schedule();
-        return true;
-    }
-
-    function retry(id) {
-        const entry = records.get(id);
-        if (!entry || entry.state !== 'failed' || !isCurrent(entry.source)) return false;
-        entry.state = 'pending';
-        update(rows());
-        schedule();
-        return true;
     }
 
     return {
-        offer, retry, refresh,
-        removeCandidate(id, candidate) {
-            const entry = records.get(id);
-            if (!entry?.items) return;
-            entry.items = entry.items.filter(item => item !== candidate);
-            if (!entry.items.length) entry.state = 'empty';
-            refresh();
-        },
+        offer: enqueue,
+        retry: enqueue,
+        reject: (id, candidateIndex) => change('reject', { id, candidate_index: candidateIndex }),
+        dismiss: ids => change('dismiss', { ids }),
+        refresh,
+        pause() { pending.clear(); },
         reset() {
+            epoch++;
+            revision++;
+            pending.clear();
             running?.controller.abort();
-            records.clear();
-            seen.clear();
-            update(rows());
+            if (exportTimer !== undefined) clearTimeout(exportTimer);
+            if (workTimer !== undefined) clearTimeout(workTimer);
+            exportTimer = workTimer = undefined;
+            update([]);
         },
     };
 }

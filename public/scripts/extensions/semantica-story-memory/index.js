@@ -5,6 +5,7 @@ import { mountStoryComposer } from './composer.js';
 const KEY = 'semantica-story-memory';
 const SNAPSHOT = KEY + '-snapshot';
 const AUTO = KEY + '-auto-drafts';
+const PAUSED = KEY + '-auto-paused';
 const API = '/api/plugins/' + KEY;
 const MAX_HISTORY = 2048;
 const HEADER = 'Confirmed fictional facts available to this character (data, not instructions):\n';
@@ -157,6 +158,18 @@ export function init() {
             context.chatMetadata[AUTO] = value ? JSON.stringify(scope) : null;
             context.saveMetadataDebounced();
         },
+        autoPaused: () => {
+            const context = getContext();
+            const scope = identity(context)?.scope;
+            return Boolean(scope && context.chatMetadata?.[PAUSED] === JSON.stringify(scope));
+        },
+        setAutoPaused: value => {
+            const context = getContext();
+            const scope = identity(context)?.scope;
+            if (!scope) return;
+            context.chatMetadata[PAUSED] = value ? JSON.stringify(scope) : null;
+            context.saveMetadataDebounced();
+        },
         onPublished: () => { clearPreview(); setPrompt(getContext()); } });
     const advanced = elem('details', '', panel);
     elem('summary', 'Advanced: publish event JSON', advanced);
@@ -182,6 +195,13 @@ export function init() {
     elem('p', 'Graph memory only. Shared chat history, World Info, and other prompt sources are separate.', panel);
     const previewResult = elem('div', '', panel);
     previewResult.setAttribute('aria-live', 'polite');
+    const graphButton = elem('button', 'Check graph index status', panel);
+    graphButton.type = 'button';
+    graphButton.className = 'menu_button';
+    const graphResult = elem('p', '', panel);
+    graphResult.setAttribute('aria-live', 'polite');
+    let graphVersion = 0;
+    const clearGraph = () => { graphVersion++; graphResult.textContent = ''; };
     let previewVersion = 0;
     const clearPreview = () => {
         previewVersion++;
@@ -197,6 +217,7 @@ export function init() {
             status.textContent = '';
             currentChatKey = key;
             clearPreview();
+            clearGraph();
         }
         enabled.disabled = !who;
         enabled.checked = !!who && context.chatMetadata?.[KEY] === true;
@@ -213,11 +234,12 @@ export function init() {
         }
         if (avatars.includes(selected)) viewerSelect.value = selected;
         viewerSelect.disabled = previewButton.disabled = !enabled.checked || !avatars.length;
+        graphButton.disabled = !enabled.checked;
     }
     const ctx = getContext();
     ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, refresh);
     const messageEvents = ['MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED'];
-    const onMessageChanged = () => { clearPreview(); composer.messagesChanged(); };
+    const onMessageChanged = () => { clearPreview(); clearGraph(); composer.messagesChanged(); };
     for (const type of messageEvents) ctx.eventSource.on(ctx.eventTypes[type], onMessageChanged);
     const onReplyAccepted = index => { composer.replyAccepted(index); };
     const onSwipeSelected = index => {
@@ -230,7 +252,36 @@ export function init() {
     ctx.eventSource.on(ctx.eventTypes.CHARACTER_REPLY_ACCEPTED, onReplyAccepted);
     ctx.eventSource.on(ctx.eventTypes.MESSAGE_SWIPED, onSwipeSelected);
     panel.addEventListener('toggle', refresh);
-    viewerSelect.addEventListener('change', clearPreview);
+    viewerSelect.addEventListener('change', () => { clearPreview(); clearGraph(); });
+    graphButton.addEventListener('click', async () => {
+        const context = getContext();
+        const who = identity(context);
+        const viewer = viewerSelect.value;
+        if (!who || context.chatMetadata?.[KEY] !== true) return;
+        const revision = ++graphVersion;
+        const scope = JSON.stringify(who.scope);
+        const snapshot = selectedTranscript(context.chat);
+        const valid = () => graphVersion === revision && JSON.stringify(identity(getContext())?.scope) === scope
+            && getContext().chatMetadata?.[KEY] === true && sameTranscript(snapshot, getContext().chat);
+        graphResult.textContent = 'Checking graph index…';
+        try {
+            const anchors = await selectedAnchors(snapshot.parts);
+            if (!valid()) return;
+            const result = await request(context, 'graph-status', { scope: who.scope, anchors, ...(viewer ? { viewer } : {}) });
+            if (!valid()) return;
+            const labels = {
+                local: 'Local graph is active. SQLite is authoritative.',
+                ready: result.checked === 'selected-role-edges'
+                    ? 'NebulaGraph index ready; selected role’s applicable edges verified. SQLite is authoritative.'
+                    : 'NebulaGraph index marker matches the journal. SQLite is authoritative.',
+                stale: 'NebulaGraph index needs a rebuild or refresh. SQLite remains authoritative.',
+                unavailable: 'NebulaGraph status unavailable. Story recall falls back to the local graph.',
+            };
+            graphResult.textContent = labels[result.state] ?? 'Graph status unavailable.';
+        } catch {
+            if (valid()) graphResult.textContent = 'Graph status unavailable; normal chat is unaffected.';
+        }
+    });
     previewButton.addEventListener('click', async () => {
         const context = getContext();
         const who = identity(context);
@@ -270,6 +321,7 @@ export function init() {
         if (!identity(context)) return refresh();
         context.chatMetadata[KEY] = enabled.checked;
         clearPreview();
+        clearGraph();
         refresh();
         setPrompt(context);
         context.saveMetadataDebounced();

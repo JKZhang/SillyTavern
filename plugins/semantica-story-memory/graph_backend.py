@@ -6,6 +6,7 @@ edges for a journal digest have been written. A remote result is never allowed
 to broaden the active audience defined by the exact SQLite replay.
 """
 import argparse
+import atexit
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import sys
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 from time import monotonic, sleep
 
 NODE = "sm_v1_grant_node"
@@ -23,6 +25,10 @@ READY = "sm_v1_ready"
 SAFE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
 HEX = re.compile(r"[a-f0-9]{64}")
 BATCH = 64
+SESSION_IDLE_TTL = 20
+SESSION_MAX_AGE = 120
+_session_lock = Lock()
+_cached_session = None
 
 
 class GraphUnavailable(RuntimeError):
@@ -77,45 +83,127 @@ class NebulaConfig:
                    space, deployment, timeout)
 
 
+@dataclass
+class _GraphSession:
+    config: NebulaConfig = field(repr=False)
+    pool: object = field(repr=False)
+    session: object = field(repr=False)
+    created: float
+    touched: float
+    selected: bool = False
+
+    def close(self):
+        try:
+            self.session.release()
+        except Exception:
+            pass  # A dead session may not acknowledge release.
+        finally:
+            try:
+                self.pool.close()
+            except Exception:
+                pass
+
+
+def _open_session(config):
+    from nebula3.Config import Config
+    from nebula3.gclient.net import ConnectionPool
+
+    cfg = Config()
+    cfg.min_connection_pool_size = cfg.max_connection_pool_size = 1
+    cfg.timeout = config.timeout_ms
+    pool = ConnectionPool()
+    try:
+        if not pool.init([(config.host, config.port)], cfg):
+            raise GraphUnavailable("Could not connect to NebulaGraph")
+        session = pool.get_session(config.user, config.password, retry_connect=False)
+    except Exception:
+        try:
+            pool.close()
+        except Exception:
+            pass
+        raise
+    now = monotonic()
+    return _GraphSession(config, pool, session, now, now)
+
+
+def close_cached_session():
+    global _cached_session
+    with _session_lock:
+        if _cached_session is not None:
+            _cached_session.close()
+            _cached_session = None
+
+
+atexit.register(close_cached_session)
+
+
+@contextmanager
+def _borrow_session(config, persistent):
+    global _cached_session
+    # The protocol worker serializes calls and explicitly opts in. A concurrent
+    # or one-shot caller always owns a separate temporary connection.
+    reuse = persistent and os.getenv("STORY_MEMORY_NEBULA_PERSISTENT_PROCESS") == "1" \
+        and os.getenv("STORY_MEMORY_NEBULA_REUSE", "1") != "0"
+    if not reuse or not _session_lock.acquire(blocking=False):
+        owned = _open_session(config)
+        try:
+            yield owned
+        finally:
+            owned.close()
+        return
+    try:
+        now = monotonic()
+        if _cached_session is not None and (
+            _cached_session.config != config or now - _cached_session.touched >= SESSION_IDLE_TTL
+            or now - _cached_session.created >= SESSION_MAX_AGE
+        ):
+            _cached_session.close()
+            _cached_session = None
+        if _cached_session is None:
+            _cached_session = _open_session(config)
+        try:
+            yield _cached_session
+        except BaseException:
+            # No replay of a failed call on a fresh socket. The next request
+            # can reconnect; recall continues to use its local authority.
+            _cached_session.close()
+            _cached_session = None
+            raise
+        else:
+            _cached_session.touched = monotonic()
+    finally:
+        _session_lock.release()
+
+
 class NebulaIndex:
     def __init__(self, config, db_path):
         self.config = config
         self.profile = digest("profile", config.deployment, str(Path(db_path).resolve()))
 
     @contextmanager
-    def connect(self, *, budget=2.5, use_space=True):
-        from nebula3.Config import Config
-        from nebula3.gclient.net import ConnectionPool
-
-        cfg = Config()
-        cfg.min_connection_pool_size = cfg.max_connection_pool_size = 1
-        cfg.timeout = self.config.timeout_ms
-        pool = ConnectionPool()
+    def connect(self, *, budget=2.5, use_space=True, persistent=False):
         deadline = monotonic() + budget
-        try:
-            if not pool.init([(self.config.host, self.config.port)], cfg):
-                raise GraphUnavailable("Could not connect to NebulaGraph")
-            with pool.session_context(self.config.user, self.config.password) as session:
-                def query(statement):
-                    for attempt in range(5):
-                        if monotonic() >= deadline:
-                            raise GraphUnavailable("Nebula graph budget elapsed")
-                        response = session.execute(statement)
-                        if response.is_succeeded():
-                            return response.as_primitive()
-                        detail = response.error_msg()
-                        # Schema creation / replica election can briefly leave a
-                        # partition without an active leader. All statements
-                        # used here are reads or idempotent writes to hashed IDs.
-                        delay = 0.15 * (2 ** attempt)
-                        if attempt == 4 or "not the leader" not in detail.lower() or monotonic() + delay >= deadline:
-                            raise GraphUnavailable(detail)
-                        sleep(delay)
-                if use_space:
-                    query(f"USE `{self.config.space}`")
-                yield query
-        finally:
-            pool.close()
+        # Administrative access never retains a writable or arbitrary USE session.
+        with _borrow_session(self.config, persistent and use_space) as connection:
+            def query(statement):
+                for attempt in range(5):
+                    if monotonic() >= deadline:
+                        raise GraphUnavailable("Nebula graph budget elapsed")
+                    response = connection.session.execute(statement)
+                    if response.is_succeeded():
+                        return response.as_primitive()
+                    detail = response.error_msg()
+                    # Schema creation / replica election can briefly leave a
+                    # partition without an active leader. Statement writes are
+                    # idempotent and the ready mark is written last.
+                    delay = 0.15 * (2 ** attempt)
+                    if attempt == 4 or "not the leader" not in detail.lower() or monotonic() + delay >= deadline:
+                        raise GraphUnavailable(detail)
+                    sleep(delay)
+            if use_space and not connection.selected:
+                query(f"USE `{self.config.space}`")
+                connection.selected = True
+            yield query
 
     def identity(self, scope, kind, value=""):
         return digest("story-graph-v1", self.profile, scope, kind, value)
@@ -133,14 +221,18 @@ class NebulaIndex:
                 edges.add((source, target))
         return sorted(actors), sorted(grants), sorted(edges)
 
+    def marker_matches(self, query, scope, events):
+        marker = self.identity(scope, "marker")
+        fingerprint = digest("journal-v1", events)
+        current = query(f"FETCH PROP ON {READY} {literal(marker)} "
+                        f"YIELD properties(vertex).digest AS stamp")
+        return current == [{"stamp": fingerprint}]
+
     def materialize(self, query, scope, events, *, force=False):
         marker = self.identity(scope, "marker")
         fingerprint = digest("journal-v1", events)
-        if not force:
-            current = query(f"FETCH PROP ON {READY} {literal(marker)} "
-                            f"YIELD properties(vertex).digest AS stamp")
-            if current == [{"stamp": fingerprint}]:
-                return False
+        if not force and self.marker_matches(query, scope, events):
+            return False
         # The graph vertices and edges are idempotent and immutable. Do not
         # remove the previous complete marker while building the next one.
         actors, grants, edges = self.vertices_edges(scope, events)
@@ -156,22 +248,39 @@ class NebulaIndex:
         query(f"INSERT VERTEX {READY}(digest) VALUES {literal(marker)}:({literal(fingerprint)})")
         return True
 
+    def role_grants(self, query, scope, viewer):
+        actor = self.identity(scope, "actor", viewer)
+        rows = query(f"GO FROM {literal(actor)} OVER {KNOWS} WHERE properties(edge).present "
+                     "YIELD dst(edge) AS grant_vid")
+        return {row["grant_vid"] for row in rows}
+
+    def expected_grants(self, scope, facts, viewer):
+        return {self.identity(scope, "grant", members[viewer]["id"]): fid
+                for fid, (_, members, _) in facts.items() if viewer in members}
+
     def active_facts(self, scope, events, facts, viewer):
-        # The complete list is derived from the exact journal snapshot and the
-        # currently selected anchors. Graph rows are hashed IDs, never prompt text.
-        expected = {self.identity(scope, "grant", members[viewer]["id"]): fid
-                    for fid, (_, members, _) in facts.items() if viewer in members}
+        # The complete list is derived from exact committed events and current
+        # anchors. Graph rows are hashed IDs, never prompt text.
+        expected = self.expected_grants(scope, facts, viewer)
         if not expected:
             return set()
-        with self.connect() as query:
+        with self.connect(persistent=True) as query:
             self.materialize(query, scope, events)
-            actor = self.identity(scope, "actor", viewer)
-            rows = query(f"GO FROM {literal(actor)} OVER {KNOWS} WHERE properties(edge).present "
-                         "YIELD dst(edge) AS grant_vid")
-        obtained = {row["grant_vid"] for row in rows}
+            obtained = self.role_grants(query, scope, viewer)
         if not set(expected).issubset(obtained):
             raise GraphUnavailable("Incomplete Nebula knowledge traversal")
         return {expected[vid] for vid in obtained if vid in expected}
+
+    def probe(self, scope, events, facts, viewer):
+        # This fixed read-only sequence never materializes or repairs a branch.
+        with self.connect(persistent=True) as query:
+            if not self.marker_matches(query, scope, events):
+                return "stale", "marker"
+            expected = self.expected_grants(scope, facts, viewer)
+            if not expected:
+                return "ready", "marker"
+            available = self.role_grants(query, scope, viewer)
+            return ("ready" if set(expected).issubset(available) else "stale", "selected-role-edges")
 
     def clear(self, query, scope, events):
         # Maintenance only, with SillyTavern stopped. Remove the marker first;
@@ -190,6 +299,20 @@ def optional_facts(db_path, scope, events, facts, viewer):
         return NebulaIndex(NebulaConfig.from_env(), db_path).active_facts(scope, events, facts, viewer)
     except Exception:  # Optional remote system; never return partially trusted rows.
         return None
+
+
+def graph_status(db_path, scope, events, facts, viewer):
+    result = {"backend": "local", "state": "local", "journal_authoritative": True, "checked": "none"}
+    if os.getenv("STORY_MEMORY_GRAPH_BACKEND") != "nebula":
+        return result
+    result.update(backend="nebula", state="unavailable")
+    try:
+        result["state"], result["checked"] = NebulaIndex(NebulaConfig.from_env(), db_path).probe(
+            scope, events, facts, viewer)
+    except Exception:
+        # Never expose SDK errors (which may contain endpoints or identifiers).
+        pass
+    return result
 
 
 def init_schema(index):

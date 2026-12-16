@@ -8,7 +8,7 @@ from time import perf_counter
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "plugins" / "semantica-story-memory"))
 import graph_backend as gb
@@ -87,6 +87,54 @@ class Offline(unittest.TestCase):
                 self.assertEqual(view(path, PARENT, CAPTAIN), [])
 
 
+    def test_readiness_offline_is_read_only_and_hides_sdk_errors(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "never-initialized.sqlite3"
+            body = {"scope": PARENT, "viewer": DETECTIVE, "anchors": [FIRST]}
+            with patch.dict(os.environ, {"STORY_MEMORY_GRAPH_BACKEND": "local"}):
+                self.assertEqual(memory.dispatch(path, "graph-status", body),
+                                 {"backend": "local", "state": "local",
+                                  "journal_authoritative": True, "checked": "none"})
+            with patch.dict(os.environ, {"STORY_MEMORY_GRAPH_BACKEND": "nebula"}), patch.object(
+                gb.NebulaConfig, "from_env", side_effect=gb.GraphUnavailable("credential and URL error")
+            ):
+                self.assertEqual(memory.dispatch(path, "graph-status", body),
+                                 {"backend": "nebula", "state": "unavailable",
+                                  "journal_authoritative": True, "checked": "none"})
+            self.assertFalse(path.exists())
+            with self.assertRaises(ValueError):
+                memory.dispatch(path, "graph-status", {"scope": PARENT, "viewer": " "})
+
+    def test_worker_session_reuse_expires_and_reconnects_after_error(self):
+        self.addCleanup(gb.close_cached_session)
+        config = self.index.config
+        fake = [Mock(created=0, touched=0, config=config) for _ in range(4)]
+        now = [0.]
+        with patch.dict(os.environ, {"STORY_MEMORY_NEBULA_PERSISTENT_PROCESS": "1",
+                                    "STORY_MEMORY_NEBULA_REUSE": "1"}), patch.object(
+            gb, "_open_session", side_effect=fake
+        ) as open_session, patch.object(gb, "monotonic", side_effect=lambda: now[0]):
+            with gb._borrow_session(config, True) as cn:
+                self.assertIs(cn, fake[0])
+            now[0] = 1.
+            with gb._borrow_session(config, True) as cn:
+                self.assertIs(cn, fake[0])
+            now[0] = 22.
+            with self.assertRaises(gb.GraphUnavailable):
+                with gb._borrow_session(config, True) as cn:
+                    self.assertIs(cn, fake[1])
+                    raise gb.GraphUnavailable("socket reset")
+            with gb._borrow_session(config, True) as cn:
+                self.assertIs(cn, fake[2])
+            with patch.dict(os.environ, {"STORY_MEMORY_NEBULA_REUSE": "0"}):
+                with gb._borrow_session(config, True) as cn:
+                    self.assertIs(cn, fake[3])
+            fake[0].close.assert_called_once()
+            fake[1].close.assert_called_once()
+            fake[3].close.assert_called_once()
+            self.assertEqual(open_session.call_count, 4)
+
+
 @unittest.skipUnless(os.getenv("STORY_MEMORY_TEST_NEBULA") == "1", "live NebulaGraph fixture not requested")
 class LiveNebula(unittest.TestCase):
     @classmethod
@@ -163,6 +211,33 @@ class LiveNebula(unittest.TestCase):
         with patch.dict(os.environ, {"STORY_MEMORY_GRAPH_BACKEND": "nebula"}):
             self.assertEqual(view(self.db, PARENT, DETECTIVE)[0]["text"], SECRET)
             self.assertEqual(view(self.db, PARENT, CAPTAIN), [])
+
+    def test_readiness_reports_marker_edge_and_partial_without_writing(self):
+        append(self.db, PARENT, [establish()])
+        scope = memory.scope(PARENT)
+        body = {"scope": PARENT, "anchors": [FIRST], "viewer": DETECTIVE}
+        modal = {"STORY_MEMORY_GRAPH_BACKEND": "nebula", "STORY_MEMORY_NEBULA_PERSISTENT_PROCESS": "1"}
+        self.addCleanup(gb.close_cached_session)
+        with patch.dict(os.environ, modal):
+            result = memory.dispatch(self.db, "graph-status", body)
+            self.assertEqual((result["state"], result["checked"]), ("stale", "marker"))
+            # A second check remains stale: health probe cannot construct the index.
+            self.assertEqual(memory.dispatch(self.db, "graph-status", body), result)
+            self.assertEqual(view(self.db, PARENT, DETECTIVE)[0]["text"], SECRET)
+            ready = memory.dispatch(self.db, "graph-status", body)
+            self.assertEqual((ready["state"], ready["checked"]), ("ready", "selected-role-edges"))
+            self.assertEqual(ready, memory.dispatch(self.db, "graph-status", body))
+            marker_only = memory.dispatch(self.db, "graph-status", body | {"viewer": CAPTAIN})
+            self.assertEqual((marker_only["state"], marker_only["checked"]), ("ready", "marker"))
+            actor = self.index.identity(scope, "actor", DETECTIVE)
+            event = self.index.identity(scope, "grant", "first")
+            with self.index.connect() as query:
+                query(f"DELETE EDGE {gb.KNOWS} {gb.literal(actor)}->{gb.literal(event)}")
+            partial = memory.dispatch(self.db, "graph-status", body)
+            self.assertEqual((partial["state"], partial["checked"]), ("stale", "selected-role-edges"))
+            self.assertEqual(view(self.db, PARENT, DETECTIVE)[0]["text"], SECRET)
+            self.assertEqual(view(self.db, PARENT, CAPTAIN), [])
+            self.assertEqual(memory.dispatch(self.db, "graph-status", body), partial)
 
     def test_rebuild_and_clear_cli_preserve_sqlite(self):
         branch = memory.scope(PARENT)

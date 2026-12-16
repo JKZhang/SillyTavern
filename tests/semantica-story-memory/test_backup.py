@@ -187,6 +187,23 @@ class ProfileMaintenance(unittest.TestCase):
         restore(self.archive, new_profile)
         self.assertEqual(self.sql("SELECT * FROM journal"), self.sql("SELECT * FROM journal", file=new_profile / JOURNAL))
 
+    def test_archive_omits_transient_draft_tables_and_unallocated_draft_text(self):
+        sentinel = "DRAFT-ONLY-MARKER-0392"
+        with closing(sqlite3.connect(self.db)) as db, db:
+            for table in ("story_draft", "story_draft_start"):
+                db.execute(f"CREATE TABLE {table} (value TEXT)")
+                db.execute(f"INSERT INTO {table} VALUES (?)", (sentinel,))
+        backup(self.profile, self.archive)
+        self.assertEqual(self.sql("SELECT value FROM story_draft"), [(sentinel,)])
+        with zipfile.ZipFile(self.archive) as archive:
+            self.assertNotIn(sentinel.encode(), archive.read(JOURNAL))
+        fresh = self.root / "fresh"
+        restore(self.archive, fresh)
+        tables = self.sql("SELECT name FROM sqlite_master WHERE type='table'", file=fresh / JOURNAL)
+        self.assertNotIn(("story_draft",), tables)
+        self.assertNotIn(("story_draft_start",), tables)
+        self.assertEqual(self.sql("SELECT * FROM journal"), self.sql("SELECT * FROM journal", file=fresh / JOURNAL))
+
     def test_empty_profile_is_portable_without_creating_a_journal(self):
         self.db.unlink()
         self.assertEqual(cleanup(self.profile)["snapshots"], 0)

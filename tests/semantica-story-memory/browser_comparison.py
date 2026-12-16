@@ -395,6 +395,8 @@ def run():
                 generate("private scene / retained in child", "Chief", True, marker=PRIVATE)
                 print("v0.4 browser: exact extraction excerpt, no automatic writes, reviewed edits, private journal, independent fork")
                 open_branch("Auto")
+                page.get_by_text("Check graph index status", exact=True).evaluate("(button) => button.click()")
+                page.get_by_text("Local graph is active. SQLite is authoritative.", exact=True).wait_for(state="attached")
                 before_auto = len(extractions)
                 generate("automatic drafts off by default", "Detective", False)
                 assert len(extractions) == before_auto and catalog() == []
@@ -415,10 +417,28 @@ def run():
                 }""")
                 page.wait_for_timeout(220)
                 assert len(extractions) == before_auto + 1, "Duplicate accepted event must not trigger another provider call"
+                page.reload(wait_until="domcontentloaded")
+                page.wait_for_function("""() => window.SillyTavern?.getContext()?.groups?.some(g => String(g.id) === '4700102')
+                    && [...document.querySelectorAll('summary')].some(x => x.textContent === 'Semantica Story Memory')""")
+                page.evaluate("""async ([id, stub]) => {
+                    const api = await import('/scripts/openai.js');
+                    Object.assign(api.oai_settings, {chat_completion_source: 'custom', custom_url: stub,
+                        custom_model: 'capture', stream_openai: false});
+                    await (await import('/scripts/group-chats.js')).openGroupById(id);
+                }""", [GROUP, stub])
+                open_branch("Auto")
+                panel.evaluate("(node) => node.open = true")
+                editor.get_by_text(re.compile(r"Message \d+ · Ready for review")).wait_for(state="attached")
+                assert len(extractions) == before_auto + 1, "Listing a recovered draft must not call the model"
+                click_editor("Pause background extraction")
+                editor.get_by_text("Resume background extraction", exact=True).wait_for(state="attached")
+                set_editor("input[aria-label^='Select draft for message']", True, "change")
+                click_editor("Review selected drafts")
+                click_editor("Resume background extraction")
                 click_editor("Open background drafts")
                 click_editor("Reject candidate")
                 assert catalog() == []
-                editor.get_by_text(re.compile(r"Message \d+ · No candidates")).wait_for(state="attached")
+                editor.get_by_text("Background draft queue (0)", exact=True).wait_for(state="attached")
                 page.evaluate("""async text => {
                     const c = SillyTavern.getContext();
                     const i = c.chat.length - 1;
@@ -441,7 +461,7 @@ def run():
                 click_editor("Publish reviewed event")
                 notice("Story event published.")
                 assert [item["text"] for item in catalog()] == [AUTO_CODE]
-                editor.get_by_text(re.compile(r"Message \d+ · No candidates")).wait_for(state="attached")
+                editor.get_by_text("Background draft queue (0)", exact=True).wait_for(state="attached")
                 page.evaluate("""async () => {
                     const c = SillyTavern.getContext();
                     const i = c.chat.length - 1;
@@ -453,7 +473,7 @@ def run():
                 auto_branch = page.evaluate("async () => (await import('/scripts/bookmarks.js')).branchChat(0)")
                 page.wait_for_function("name => SillyTavern.getContext().getCurrentChatId() === name", arg=auto_branch)
                 assert not editor.locator("input[aria-label='Automatically draft from accepted replies']").evaluate("(box) => box.checked")
-                print("v0.7 browser: nonblocking accepted-reply extraction, dedup, reject, edit, swipe and branch isolation; decision is off by default")
+                print("v1.0 browser: verified graph status, nonblocking extraction, reload recovery, review selection, pause, dedup, reject, edit, swipe and branch isolation")
                 chromium.close()
         except Exception:
             print(re.sub(r"\x1b\[[0-9;]*m", "", log.read_text())[-8000:])

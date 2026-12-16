@@ -66,10 +66,16 @@ export function mountStoryComposer(panel, host) {
     const autoToggle = elem(autoLabel, 'input');
     autoToggle.type = 'checkbox';
     autoToggle.setAttribute('aria-label', 'Automatically draft from accepted replies');
-    elem(editor, 'small', 'Opt in per chat. Sends each accepted reply to the configured Chat Completion provider; drafts remain in this tab only.');
+    elem(editor, 'small', 'Opt in per chat. Sends only the selected reply to the configured Chat Completion provider. Drafts persist locally; nothing is published without review.');
     const drafts = elem(editor, 'details');
     drafts.open = true;
     const draftSummary = elem(drafts, 'summary', 'Background draft queue (0)');
+    const draftRefresh = button(drafts, 'Refresh draft queue');
+    const draftPause = button(drafts, 'Pause background extraction');
+    const reviewSelected = button(drafts, 'Review selected drafts');
+    const dismissSelected = button(drafts, 'Dismiss selected drafts');
+    const draftStatus = elem(drafts, 'p');
+    draftStatus.setAttribute('role', 'status');
     const draftRows = elem(drafts, 'div');
     const conflictButton = button(editor, 'Ask decision model about this revision');
     const conflictResult = elem(editor, 'p');
@@ -94,11 +100,16 @@ export function mountStoryComposer(panel, host) {
     let disposed = false;
     let autoScope;
     let draftEpoch = 0;
+    let recoveredDrafts = [];
+    const selectedDrafts = new Set();
 
     const autoQueue = createAutoDraftQueue({
         extract: extractCandidates,
-        isCurrent: currentDraft,
+        context: draftContext,
+        request: payload => req('drafts', payload),
+        active: () => !disposed && host.enabled() && host.autoEnabled() && !host.autoPaused(),
         update: renderQueue,
+        onError: error => { draftStatus.textContent = error; },
     });
 
     function lock() {
@@ -119,6 +130,10 @@ export function mountStoryComposer(panel, host) {
         extract.disabled = !allowed || publishing || Boolean(extraction) || operation.value !== 'create';
         autoToggle.disabled = !allowed;
         autoToggle.checked = allowed && host.autoEnabled();
+        draftPause.disabled = !autoToggle.checked || publishing;
+        draftPause.textContent = host.autoPaused() ? 'Resume background extraction' : 'Pause background extraction';
+        reviewSelected.disabled = publishing || !recoveredDrafts.some(draft => selectedDrafts.has(draft.id) && draft.state === 'ready');
+        dismissSelected.disabled = publishing || selectedDrafts.size === 0;
         conflictButton.hidden = !(operation.value === 'revise' && selectedFact() && !selectedFact().private);
         conflictResult.hidden = conflictButton.hidden;
         conflictButton.disabled = !allowed || publishing;
@@ -224,11 +239,14 @@ export function mountStoryComposer(panel, host) {
     }
 
     function syncAutoScope() {
-        const key = host.enabled() && host.autoEnabled() ? scopeKey : null;
+        const key = host.enabled() ? scopeKey : null;
         if (autoScope !== key) {
             autoScope = key;
             draftEpoch++;
+            selectedDrafts.clear();
+            draftStatus.textContent = '';
             autoQueue.reset();
+            if (key) autoQueue.refresh();
         }
     }
 
@@ -259,6 +277,9 @@ export function mountStoryComposer(panel, host) {
         }
         if (!host.enabled()) change({ clearDraftEvidence: true });
         syncAutoScope();
+        // A native reload can finish restoring messages without changing the scope ID.
+        // Re-list on CHAT_CHANGED/panel refresh as well as on scope transitions.
+        if (host.enabled()) autoQueue.refresh();
         lock();
     }
 
@@ -285,7 +306,7 @@ export function mountStoryComposer(panel, host) {
                 || !host.sameTranscript(adopted.transcript, host.getContext().chat))) {
                 throw new Error('The source message changed. Request new suggestions or clear the draft.');
             }
-            const id = crypto.randomUUID();
+            const id = adopted?.review?.event_id ?? crypto.randomUUID();
             const kind = mode === 'share' || mode === 'retract' ? mode : 'establish';
             const event = { id, kind, fact: existing?.id ?? id,
                 source: source.value.trim() || (mode === 'private' ? 'Private scene' : index >= 0 ? 'Message ' + (index + 1) : 'Manual') };
@@ -305,10 +326,14 @@ export function mountStoryComposer(panel, host) {
             const anchors = await host.selectedAnchors(snap.transcript.parts);
             if (!current(snap) || version !== attempt) return;
             event.anchor = index < 0 ? null : anchors[index];
+            if (adopted?.review && adopted.review.anchor !== event.anchor) {
+                throw new Error('The draft source no longer matches the selected reply.');
+            }
             const base = { scope: snap.scope, anchors, expected_revision: existing?.revision ?? null };
+            if (adopted?.review) base.draft_review = { id: adopted.review.id, candidate_index: adopted.review.candidate_index };
             const result = await req('impact', { ...base, event });
             if (!current(snap) || version !== attempt) return;
-            review = { snap, request: { ...base, events: [event], expected_version: result.version }, resolve: adopted?.resolve };
+            review = { snap, request: { ...base, events: [event], expected_version: result.version } };
             elem(impact, 'p', 'Before: ' + describe(result.before));
             elem(impact, 'p', 'After: ' + describe(result.after));
             if (adopted) elem(impact, 'blockquote', adopted.quote);
@@ -328,7 +353,7 @@ export function mountStoryComposer(panel, host) {
         try {
             const result = await req('append', approved.request);
             if (current(approved.snap)) {
-                approved.resolve?.();
+                autoQueue.refresh();
                 change({ clearDraftEvidence: true });
                 status.textContent = result.added ? 'Story event published.' : 'This reviewed event was already published.';
                 factText.value = source.value = sourceNumber.value = '';
@@ -345,50 +370,98 @@ export function mountStoryComposer(panel, host) {
         }
     }
 
-    function currentDraft(source) {
-        const context = host.getContext();
-        return !disposed && source.epoch === draftEpoch && host.enabled() && host.autoEnabled()
-            && source.key === JSON.stringify(host.identity(context)?.scope)
-            && host.sameTranscript(source.prefix, context.chat.slice(0, source.index + 1));
+    function eligibleExcerpt(message) {
+        return message && !message.is_user && !message.is_system && typeof message.mes === 'string'
+            && message.mes.trim() && message.mes.trim() !== '...' && message.mes.length <= MAX_EXCERPT_LENGTH
+            ? message.mes : null;
+    }
+
+    async function draftContext() {
+        if (disposed || !host.enabled()) return null;
+        const snap = snapshot();
+        if (snap.transcript.originalLength > 2048) return null;
+        const messages = host.getContext().chat.map(eligibleExcerpt);
+        const anchors = await host.selectedAnchors(snap.transcript.parts);
+        return { ...snap, anchors, current: () => current(snap), excerpt: index => messages[index] };
     }
 
     async function replyAccepted(index) {
-        if (disposed || !host.enabled() || !host.autoEnabled()) return;
+        if (disposed || !host.enabled() || !host.autoEnabled() || host.autoPaused()) return;
         const context = host.getContext();
         const key = JSON.stringify(host.identity(context)?.scope);
-        const msg = context.chat[index];
-        if (!Number.isInteger(index) || index < 0 || !msg || msg.is_user || msg.is_system
-            || typeof msg.mes !== 'string' || !msg.mes.trim() || msg.mes.trim() === '...'
-            || msg.mes.length > MAX_EXCERPT_LENGTH || context.chat.length > 2048) return;
-        const source = { key, index, excerpt: msg.mes, epoch: draftEpoch,
-            prefix: host.selectedTranscript(context.chat.slice(0, index + 1)) };
+        if (!Number.isInteger(index) || index < 0 || context.chat.length > 2048 || !eligibleExcerpt(context.chat[index])) return;
+        const stamp = draftEpoch;
+        const prefix = host.selectedTranscript(context.chat.slice(0, index + 1));
         try {
-            const id = (await host.selectedAnchors(source.prefix.parts)).at(-1);
-            if (id && currentDraft(source)) autoQueue.offer({ ...source, id });
+            const anchor = (await host.selectedAnchors(prefix.parts)).at(-1);
+            const now = host.getContext();
+            if (anchor && stamp === draftEpoch && !disposed && key === JSON.stringify(host.identity(now)?.scope)
+                && host.sameTranscript(prefix, now.chat.slice(0, index + 1))) {
+                autoQueue.offer({ key, anchor, index });
+            }
         } catch {
-            // Secure-context hashing or optional extraction failure does not block story generation.
+            // Optional suggestions and secure-context hashing never block chat generation.
         }
     }
 
     function renderQueue(entries) {
+        recoveredDrafts = entries;
+        const shown = new Set(entries.map(entry => entry.id));
+        for (const id of selectedDrafts) if (!shown.has(id)) selectedDrafts.delete(id);
         draftSummary.textContent = 'Background draft queue (' + entries.length + ')';
         draftRows.replaceChildren();
-        const names = { pending: 'Queued', running: 'Extracting', ready: 'Ready for review', empty: 'No candidates', failed: 'Extraction unavailable' };
+        const names = { queued: 'Queued', running: 'Extracting', ready: 'Ready for review', completed: 'No candidates', failed: 'Extraction unavailable' };
         for (const entry of entries) {
-            const row = elem(draftRows, 'div', 'Message ' + (entry.source.index + 1) + ' · ' + names[entry.state]);
-            if (entry.state === 'failed') button(row, 'Retry extraction').addEventListener('click', () => autoQueue.retry(entry.source.id));
-            if (entry.state !== 'ready') continue;
-            button(row, 'Open background drafts').addEventListener('click', () => {
-                if (!currentDraft(entry.source) || publishing) return;
-                if (operation.value !== 'create') {
-                    operation.value = 'create';
-                    operation.dispatchEvent(new Event('change'));
-                }
-                change({ clearDraftEvidence: true });
-                sourceNumber.value = String(entry.source.index + 1);
-                renderCandidates(entry.items, snapshot(), entry.source.index, candidate => autoQueue.removeCandidate(entry.source.id, candidate));
-                status.textContent = 'Background suggestions only. Review and publish explicitly.';
+            if (!(entry.state in names)) continue;
+            const row = elem(draftRows, 'div');
+            const selectable = elem(elem(row, 'label'), 'input');
+            selectable.type = 'checkbox';
+            selectable.setAttribute('aria-label', 'Select draft for message ' + (entry.index + 1));
+            selectable.checked = selectedDrafts.has(entry.id);
+            selectable.addEventListener('change', () => {
+                if (selectable.checked) selectedDrafts.add(entry.id);
+                else selectedDrafts.delete(entry.id);
+                lock();
             });
+            elem(row, 'span', 'Message ' + (entry.index + 1) + ' · ' + names[entry.state]);
+            if (entry.state === 'failed') {
+                const retry = button(row, 'Retry extraction');
+                retry.disabled = !host.autoEnabled() || host.autoPaused();
+                retry.addEventListener('click', () => autoQueue.retry({ ...entry, key: scopeKey }));
+            }
+            if (entry.state === 'ready') button(row, 'Open background drafts').addEventListener('click', () => void openDrafts([entry]));
+        }
+        lock();
+    }
+
+    async function openDrafts(entries) {
+        if (publishing) return;
+        try {
+            const view = await draftContext();
+            if (!view?.current()) return;
+            const valid = entries.filter(entry => entry.state === 'ready' && view.anchors[entry.index] === entry.anchor);
+            if (!valid.length) return;
+            if (operation.value !== 'create') {
+                operation.value = 'create';
+                operation.dispatchEvent(new Event('change'));
+            }
+            change({ clearDraftEvidence: true });
+            for (const entry of valid) {
+                const excerpt = view.excerpt(entry.index);
+                if (!excerpt) continue;
+                const queued = entry.candidates.map((item, index) => ({ item, index }))
+                    .filter(({ item, index }) => !entry.consumed.includes(index) && !(entry.rejected ?? []).includes(index)
+                        && excerpt.includes(item.quote))
+                    .map(({ item, index }) => ({ ...item, review: {
+                        id: entry.id, candidate_index: index, event_id: item.event_id, anchor: entry.anchor,
+                    } }));
+                if (!queued.length) continue;
+                elem(candidates, 'h5', 'Message ' + (entry.index + 1));
+                renderCandidates(queued, view, entry.index, true);
+            }
+            status.textContent = 'Background suggestions only. Review and publish explicitly.';
+        } catch (error) {
+            draftStatus.textContent = error.message;
         }
     }
 
@@ -417,8 +490,8 @@ export function mountStoryComposer(panel, host) {
         }
     }
 
-    function renderCandidates(items, snap, index, resolve = () => {}) {
-        candidates.replaceChildren();
+    function renderCandidates(items, snap, index, append = false) {
+        if (!append) candidates.replaceChildren();
         if (!items.length) elem(candidates, 'p', 'No usable factual candidates in the selected message.');
         for (const candidate of items) {
             const card = elem(candidates, 'div');
@@ -435,8 +508,13 @@ export function mountStoryComposer(panel, host) {
                 () => !publishing && result.isConnected && current(snap)));
             if (candidate.classification === 'confirmed') {
                 button(card, 'Review this candidate').addEventListener('click', () => {
-                    if (!current(snap) || publishing || sourceIndex(snap, true) !== index) return;
-                    adopted = { ...snap, index, quote: candidate.quote, candidate, resolve: () => resolve(candidate) };
+                    if (!current(snap) || publishing) return;
+                    if (candidate.review) {
+                        sourceNumber.value = String(index + 1);
+                    } else if (sourceIndex(snap, true) !== index) {
+                        return;
+                    }
+                    adopted = { ...snap, index, quote: candidate.quote, candidate, review: candidate.review };
                     factText.value = candidate.text;
                     source.value = 'Reviewed excerpt · Message ' + (index + 1);
                     change();
@@ -450,7 +528,7 @@ export function mountStoryComposer(panel, host) {
                     factText.value = source.value = '';
                     change();
                 }
-                resolve(candidate);
+                if (candidate.review) void autoQueue.reject(candidate.review.id, candidate.review.candidate_index);
                 card.remove();
                 status.textContent = 'Candidate rejected; no story memory was written.';
             });
@@ -500,9 +578,19 @@ export function mountStoryComposer(panel, host) {
     extract.addEventListener('click', () => void suggest());
     autoToggle.addEventListener('change', () => {
         host.setAuto(autoToggle.checked);
-        syncAutoScope();
+        if (!autoToggle.checked) autoQueue.pause();
+        autoQueue.refresh();
         lock();
     });
+    draftPause.addEventListener('click', () => {
+        host.setAutoPaused(!host.autoPaused());
+        if (host.autoPaused()) autoQueue.pause();
+        autoQueue.refresh();
+        lock();
+    });
+    draftRefresh.addEventListener('click', () => { draftStatus.textContent = ''; autoQueue.refresh(); });
+    reviewSelected.addEventListener('click', () => void openDrafts(recoveredDrafts.filter(draft => selectedDrafts.has(draft.id))));
+    dismissSelected.addEventListener('click', () => { void autoQueue.dismiss([...selectedDrafts]); });
     conflictButton.title = 'Sends the draft, chosen excerpt, and selected non-private fact to the configured decision model.';
     conflictButton.addEventListener('click', async () => {
         try {

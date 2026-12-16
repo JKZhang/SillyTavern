@@ -101,7 +101,7 @@ the original remains independently isolated and can be retired separately.
 
 ## Validation
 
-Default regression runs four offline invariant/fallback tests with no graph
+Default v1.0 regression runs six offline invariant/fallback tests with no graph
 server. For a disposable loopback 3.8 fixture named `story_v7_*` only, initialize
 the schema as above and run:
 
@@ -110,7 +110,7 @@ STORY_MEMORY_TEST_NEBULA=1 "$SEMANTICA_STORY_PYTHON" \
   tests/semantica-story-memory/test_graph_backend.py -v
 ```
 
-Observed against NebulaGraph 3.8.0 and SDK 3.8.3 on a single host: nine tests
+The v0.7 run against NebulaGraph 3.8.0 and SDK 3.8.3 on a single host: nine tests
 passed (four offline plus five live). Live tests include **26** exact
 role/fork/anchor/profile/recall comparisons with fallback prohibited; a real
 remote write interrupted before the ready marker; a removed remote edge
@@ -140,3 +140,47 @@ capacity or latency claim. A separate real SillyTavern HTTP/CSRF smoke also
 verified authorized and unauthorized recall, removed-anchor exclusion, and
 the presence of the graph ready marker and KNOWS edge independently; local
 ContextGraph fallback was disallowed for that smoke.
+
+## v1.0 readiness and recovery
+
+Use **Check graph status** in the story-memory panel (or the authenticated
+same-origin `POST /api/plugins/semantica-story-memory/graph-status` endpoint).
+It checks the selected branch, with optional viewer and accepted anchors,
+without initializing the SQLite journal, rebuilding Nebula, contacting a
+model, or changing any story event. It reports only:
+
+| Field | Meaning |
+| --- | --- |
+| `backend` | `local` (default) or configured `nebula`. |
+| `state` | `local`, `ready`, `stale` (no matching ready marker or a missing expected grant), or `unavailable` (connection, driver, configuration or query failure). |
+| `checked` | `none`, `marker`, or `selected-role-edges`. A ready marker alone is not verification of all graph edges. The stronger edge check runs only when the selected viewer has committed grants for the accepted anchors. |
+| `journal_authoritative` | Always true; graph availability never changes the story authority. |
+
+The result does not expose story text, hashes, credentials, network addresses,
+or provider error messages. If the panel reports `stale`, a subsequent
+eligible recall can rebuild a missing/outdated marker; if the marker already
+matches but an expected edge is missing, use the offline rebuild command
+above. During an outage, the authoritative local recall remains available and
+the next request can reconnect. Non-enumeration of raw facts does not make
+graph status a replacement for authentication; it uses SillyTavern's normal
+plugin authentication and CSRF protection.
+
+The persistent story worker can reuse **one** SDK session per process for the
+same server/configuration. It does not cache a profile, branch, journal, edge
+reader result or role grant in memory. Next use replaces a session after 20
+seconds of idle or two minutes of age; worker exit cleans it up. A network or
+query error discards the session rather than silently replaying failed
+statements on a new connection. Set `STORY_MEMORY_NEBULA_REUSE=0` to use
+fresh sessions instead. Pooling is internal to the persistent worker, not
+required for one-shot or maintenance commands.
+
+The v1.0 disposable loopback run passed **13 graph tests** (six offline and
+seven live, including the opt-in capacity case). An actual SillyTavern HTTP
+smoke using the persistent worker rejected a missing CSRF token with 403,
+reported stale without creating a journal, returned the exact fact only to
+the intended role, and reported readiness with selected-role edges. In a
+separate live fault injection, graphd alone was stopped and started again:
+the same persistent worker moved from ready to unavailable to ready, and
+its SQLite fallback returned the same authorized result (and no result to
+the uninformed role) throughout the outage. This does not simulate multiple
+storage hosts, replica failover, or production network conditions.

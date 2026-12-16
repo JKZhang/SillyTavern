@@ -27,6 +27,7 @@ DIRECTORIES = {
     "characters": (2, {".png", ".webp", ".json"}),
     "worlds": (2, {".json"}),
 }
+DRAFT_TABLES = ("story_draft", "story_draft_start")
 MAX_FILES = 100_000
 MAX_MEMBER = 2 * 1024**3
 MAX_TOTAL = 8 * 1024**3
@@ -170,6 +171,11 @@ def backup(profile, archive):
                 check_db(source)
                 source.backup(copy)
                 copy.execute("PRAGMA journal_mode=DELETE")
+                for name in DRAFT_TABLES:
+                    copy.execute(f'DROP TABLE IF EXISTS "{name}"')
+                copy.commit()
+                # Draft text may be present in freed SQLite pages, not just table rows.
+                copy.execute("VACUUM")
                 check_db(copy)
             files[JOURNAL] = target_db
         validate_names(files)
@@ -299,7 +305,7 @@ def cleanup(profile, apply=False, confirm=None):
         fingerprint = hashlib.sha256(json.dumps(plan, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
         if apply:
             require(confirm == fingerprint, "Cleanup plan changed or was not confirmed; run a new dry run.")
-            unknown = tables - {"journal", "fork_receipt", "publication", "sqlite_sequence"}
+            unknown = tables - {"journal", "fork_receipt", "publication", "sqlite_sequence", *DRAFT_TABLES}
             require(not unknown, "Unknown journal tables; leave the profile unchanged.")
             for orphan in plan:
                 branch = scope(orphan["scope"])

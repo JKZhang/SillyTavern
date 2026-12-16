@@ -50,3 +50,8 @@ jobs:
           export SEMANTICA_STORY_PYTHON="$(command -v python)"
           export ST_BROWSER_PYTHON="$SEMANTICA_STORY_PYTHON"
           bash tests/semantica-story-memory/run_regression.sh
+      - name: Rehearse upgrade and isolated rollback from v0.7
+        run: |
+          git fetch --depth=1 https://github.com/JKZhang/SillyTavern.git e807cea5fe29aabc77fab9ca8e91a2fc7632a9bc
+          export SEMANTICA_STORY_PYTHON="$(command -v python)"
+          python tests/semantica-story-memory/migration_smoke.py

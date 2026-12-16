@@ -1,4 +1,4 @@
-# Semantica Story Memory (v0.7)
+# Semantica Story Memory (v1.0)
 
 SillyTavern owns the conversation and generation; Semantica supplies confirmed
 fictional facts for the active character. This is an opt-in, local prototype.
@@ -78,7 +78,7 @@ publishable as facts. Changing the selected message invalidates pending
 candidates and approval. Text Completion providers are not supported for this
 optional feature; manual entry still works.
 
-### Automatic draft queue (v0.5)
+### Durable automatic draft queue
 
 In an opted-in chat, turn on **Automatically draft from accepted replies**.
 A successful selected assistant reply, or selection of an existing swipe,
@@ -90,23 +90,33 @@ provider and therefore can contribute to its usage or rate limits.
 
 Open **Background draft queue**, choose **Open background drafts**, and review
 the candidates before explicitly publishing. One accepted transcript digest
-is queued once per opted-in foreground chat session. Rejected/confirmed items
-leave the queue. Failures can be retried manually; switching chats, changing
-a prefix via edit/swipe, or disabling the feature makes old work inapplicable.
-The queue is intentionally bounded and in-memory, not a hidden permanent log.
-The opt-in applies to this exact chat; branches do not inherit it. Replies
-over 2,000 characters and chats over 2,048 messages are skipped.
+deduplicates on the server across reloads and tabs. Ready drafts are recovered
+from the local profile without calling a provider. Use **Pause background
+extraction** to stop new starts, or select several messages to open their
+candidates for review or dismiss them as a batch. An already-started request
+may finish while paused. Rejected/confirmed items leave the review list.
+Failed or expired leases require explicit retry. Switching chats or editing /
+swiping to a different prefix removes those drafts from the current review
+list; publication from a stale or already-reviewed draft is refused.
 
-The prior local recall regression is not a timing estimate for background
-extraction. See the [recall timing breakdown](semantica-story-memory-recall-profile.md)
-for separate cold-start and warmed-process measurements.
+The queue stores bounded candidate text and brief quotes, not transcripts.
+It allows up to 20 starts per chat per rolling day and three tries per
+draft. The opt-in applies to this exact chat; branches do not inherit it.
+Replies over 2,000 characters and chats over 2,048 messages are skipped.
+See [draft storage and approval guarantees](semantica-story-memory-drafts.md).
+
+The Python worker stays warm by default and reads current SQLite state for every
+request. See [worker limits, rollback and measured HTTP timing](semantica-story-memory-worker.md)
+for the warm HTTP result and the separate cold-start cost.
 
 ### Optional backends and decision advice (v0.6–v0.7)
 
 - **NebulaGraph 3.8**: [configure and rebuild the optional graph index](semantica-story-memory-nebula.md).
   SQLite remains authoritative, and only hashes and knowledge relations are
   materialized remotely. If the graph read is incomplete or unavailable, the
-  local path reconstructs from the exact same source.
+  local path reconstructs from the exact same source. **Check graph index
+  status** is a read-only probe for the selected chat/role; it does not repair
+  anything. Use the offline command for explicit rebuilds.
 - **Jev 1.14 / aiXdecision-4B**: [configure optional advisory checks](semantica-story-memory-decision.md).
   A second opinion is an explicit button on a quoted candidate or an ordinary
   revised fact; it sends only the displayed evidence and, for a conflict check,
@@ -244,7 +254,9 @@ Deleting/readjusting a chat is not physical deletion of its journal.
 Use the [offline backup, restore and cleanup guide](semantica-story-memory-backup.md)
 to keep one profile's chat files and SQLite journal together. A normal ST chat
 export does not include the separate memory. Existing v0.1–v0.1.2 journals
-remain readable by v0.4 and do not require a destructive migration.
+remain readable by v1.0 and do not require a destructive migration. Use the
+offline guide for the verified v0.7 upgrade and fresh-copy rollback. Unpublished
+drafts are deliberately excluded from portable backups.
 
 ## Automated verification
 

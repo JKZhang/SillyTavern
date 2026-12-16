@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../.."
 : "${SEMANTICA_STORY_PYTHON:?Set SEMANTICA_STORY_PYTHON to the absolute path of a Python with the pinned Semantica installed}"
 export SEMANTICA_STORY_PYTHON
 # A standard regression never contacts an operator's configured real provider or graph.
-unset SEMANTICA_STORY_DECISION_CONFIG STORY_MEMORY_GRAPH_BACKEND STORY_MEMORY_TEST_NEBULA
+unset SEMANTICA_STORY_DECISION_CONFIG STORY_MEMORY_GRAPH_BACKEND STORY_MEMORY_TEST_NEBULA STORY_MEMORY_TEST_NEBULA_CAPACITY STORY_MEMORY_WORKER
 PY=${ST_BROWSER_PYTHON:-python3}
 work=$(mktemp -d)
 server=''
@@ -18,7 +18,8 @@ cleanup() {
 }
 trap cleanup EXIT
 node_modules/.bin/eslint public/script.js public/scripts/{bookmarks,events}.js public/scripts/extensions/semantica-story-memory/{index,composer,extract,auto-drafts}.js
-node --experimental-vm-modules --test tests/semantica-story-memory/{extract,auto-drafts}.test.mjs
+node --experimental-vm-modules --test tests/semantica-story-memory/{extract,auto-drafts,worker-pool}.test.mjs
+"$SEMANTICA_STORY_PYTHON" tests/semantica-story-memory/test_drafts.py -v
 "$PY" tests/semantica-story-memory/test_backup.py -v
 "$SEMANTICA_STORY_PYTHON" tests/semantica-story-memory/test_decision.py -v
 "$SEMANTICA_STORY_PYTHON" tests/semantica-story-memory/test_graph_backend.py -v

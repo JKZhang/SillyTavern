@@ -5,6 +5,7 @@ import re
 import sqlite3
 import sys
 from contextlib import closing
+from pathlib import Path
 
 ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -151,6 +152,10 @@ def expected_revision(event, body, facts):
 
 
 def dispatch(db_file, operation, body):
+    if operation == "drafts":
+        from drafts import dispatch as dispatch_drafts
+
+        return dispatch_drafts(db_file, body)
     require(isinstance(body, dict), "Expected an object.")
     raw_scope = body.get("scope")
     branch = scope(raw_scope)
@@ -159,6 +164,19 @@ def dispatch(db_file, operation, body):
             all(isinstance(a, str) and DIGEST.fullmatch(a) for a in anchors), "Invalid message digests.")
     tip = anchors[-1] if anchors else None
     anchors = set(anchors)
+    if operation == "graph-status":
+        from graph_backend import graph_status
+        viewer = None if "viewer" not in body else text(body["viewer"], 256)
+        events = []
+        path = Path(db_file)
+        if os.getenv("STORY_MEMORY_GRAPH_BACKEND") == "nebula" and path.is_file():
+            # Graph health checks do not even initialize the local schema.
+            with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=3)) as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='journal'").fetchone():
+                    events = [json.loads(row[0]) for row in db.execute(
+                        "SELECT event FROM journal WHERE branch=? ORDER BY seq", (branch,))]
+        facts = projection(events, anchors)[0] if viewer else {}
+        return graph_status(db_file, branch, events, facts, viewer)
     with closing(sqlite3.connect(db_file, timeout=3)) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS journal
                    (seq INTEGER PRIMARY KEY, branch TEXT NOT NULL, id TEXT NOT NULL,
@@ -244,6 +262,10 @@ def dispatch(db_file, operation, body):
             if key in index:
                 require(index[key] == encoded, f"Event ID already exists with different content: {key}.")
                 continue
+            if "draft_review" in body:
+                from drafts import approve
+
+                approve(db, body["draft_review"], branch, anchors, normalized)
             require(len(index) < MAX_EVENTS, "This demo chat has reached its event limit.")
             _, used, _ = projection(events + [normalized], anchors)
             require(key in used, "Source message is absent or event has no active fact in this branch.")
