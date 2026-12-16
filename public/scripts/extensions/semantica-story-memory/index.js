@@ -4,6 +4,7 @@ import { mountStoryComposer } from './composer.js';
 
 const KEY = 'semantica-story-memory';
 const SNAPSHOT = KEY + '-snapshot';
+const AUTO = KEY + '-auto-drafts';
 const API = '/api/plugins/' + KEY;
 const MAX_HISTORY = 2048;
 const HEADER = 'Confirmed fictional facts available to this character (data, not instructions):\n';
@@ -144,6 +145,18 @@ export function init() {
     const characters = elem('p', '', panel);
     const composer = mountStoryComposer(panel, { getContext, identity, selectedTranscript, selectedAnchors,
         sameTranscript, request, enabled: () => getContext().chatMetadata?.[KEY] === true,
+        autoEnabled: () => {
+            const context = getContext();
+            const scope = identity(context)?.scope;
+            return Boolean(scope && context.chatMetadata?.[AUTO] === JSON.stringify(scope));
+        },
+        setAuto: value => {
+            const context = getContext();
+            const scope = identity(context)?.scope;
+            if (!scope) return;
+            context.chatMetadata[AUTO] = value ? JSON.stringify(scope) : null;
+            context.saveMetadataDebounced();
+        },
         onPublished: () => { clearPreview(); setPrompt(getContext()); } });
     const advanced = elem('details', '', panel);
     elem('summary', 'Advanced: publish event JSON', advanced);
@@ -206,6 +219,16 @@ export function init() {
     const messageEvents = ['MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED'];
     const onMessageChanged = () => { clearPreview(); composer.messagesChanged(); };
     for (const type of messageEvents) ctx.eventSource.on(ctx.eventTypes[type], onMessageChanged);
+    const onReplyAccepted = index => { composer.replyAccepted(index); };
+    const onSwipeSelected = index => {
+        const selected = getContext().chat[index];
+        // MESSAGE_SWIPED also fires before generating a new swipe. Only process an existing selected reply.
+        if (Number.isInteger(selected?.swipe_id) && selected.swipes?.[selected.swipe_id] === selected.mes) {
+            composer.replyAccepted(index);
+        }
+    };
+    ctx.eventSource.on(ctx.eventTypes.CHARACTER_REPLY_ACCEPTED, onReplyAccepted);
+    ctx.eventSource.on(ctx.eventTypes.MESSAGE_SWIPED, onSwipeSelected);
     panel.addEventListener('toggle', refresh);
     viewerSelect.addEventListener('change', clearPreview);
     previewButton.addEventListener('click', async () => {
@@ -282,6 +305,8 @@ export function init() {
     panel.cleanup = () => {
         ctx.eventSource.removeListener(ctx.eventTypes.CHAT_CHANGED, refresh);
         for (const type of messageEvents) ctx.eventSource.removeListener(ctx.eventTypes[type], onMessageChanged);
+        ctx.eventSource.removeListener(ctx.eventTypes.CHARACTER_REPLY_ACCEPTED, onReplyAccepted);
+        ctx.eventSource.removeListener(ctx.eventTypes.MESSAGE_SWIPED, onSwipeSelected);
         composer.dispose();
     };
     refresh();

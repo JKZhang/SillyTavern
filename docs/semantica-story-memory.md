@@ -1,8 +1,10 @@
-# Semantica Story Memory (v0.4)
+# Semantica Story Memory (v0.7)
 
 SillyTavern owns the conversation and generation; Semantica supplies confirmed
 fictional facts for the active character. This is an opt-in, local prototype.
-It requires no external model or embedding service to build or query memory.
+Its default memory path requires no external model or embedding service.
+Automatic suggestions, the NebulaGraph index, and decision-model advice are
+all independently opt-in.
 
 ## Start locally
 
@@ -75,6 +77,42 @@ audience, and explicitly publish. Claims and speculation in the list are not
 publishable as facts. Changing the selected message invalidates pending
 candidates and approval. Text Completion providers are not supported for this
 optional feature; manual entry still works.
+
+### Automatic draft queue (v0.5)
+
+In an opted-in chat, turn on **Automatically draft from accepted replies**.
+A successful selected assistant reply, or selection of an existing swipe,
+queues extraction from that reply's text only. Streaming fragments, unfinished
+swipes, failed generations, greetings on chat open, and user/system messages
+are not background extraction triggers. The queue does not wait on a provider
+inside story generation. It sends to your configured **Chat Completion**
+provider and therefore can contribute to its usage or rate limits.
+
+Open **Background draft queue**, choose **Open background drafts**, and review
+the candidates before explicitly publishing. One accepted transcript digest
+is queued once per opted-in foreground chat session. Rejected/confirmed items
+leave the queue. Failures can be retried manually; switching chats, changing
+a prefix via edit/swipe, or disabling the feature makes old work inapplicable.
+The queue is intentionally bounded and in-memory, not a hidden permanent log.
+The opt-in applies to this exact chat; branches do not inherit it. Replies
+over 2,000 characters and chats over 2,048 messages are skipped.
+
+The prior local recall regression is not a timing estimate for background
+extraction. See the [recall timing breakdown](semantica-story-memory-recall-profile.md)
+for separate cold-start and warmed-process measurements.
+
+### Optional backends and decision advice (v0.6–v0.7)
+
+- **NebulaGraph 3.8**: [configure and rebuild the optional graph index](semantica-story-memory-nebula.md).
+  SQLite remains authoritative, and only hashes and knowledge relations are
+  materialized remotely. If the graph read is incomplete or unavailable, the
+  local path reconstructs from the exact same source.
+- **Jev 1.14 / aiXdecision-4B**: [configure optional advisory checks](semantica-story-memory-decision.md).
+  A second opinion is an explicit button on a quoted candidate or an ordinary
+  revised fact; it sends only the displayed evidence and, for a conflict check,
+  the chosen non-private comparison fact. It never replaces the operator's
+  classification or audience, writes an event, or changes a character reply.
+  Missing advice, abstention, and timeouts do not block manual review.
 
 ### Private scenes and separate prompt sources
 
@@ -196,7 +234,8 @@ This is prompt scoping for **fictional characters**, not an access control
 system for real users or a guarantee about model text. Anyone who can edit
 the same ST account can inspect its fictional facts. The addon cannot remove
 secrets present in existing history, lorebooks, or other extensions. No
-automatic publishing, model policy decisions or graph database deployment. Back up or remove the separate
+automatic publishing or model policy decisions; the optional graph index does
+not replace the SQLite journal. Back up or remove the separate
 `semantica-story-memory.sqlite3` file in the ST user data directory when needed.
 Deleting/readjusting a chat is not physical deletion of its journal.
 

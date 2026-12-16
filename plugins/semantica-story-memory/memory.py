@@ -1,5 +1,6 @@
 """One bounded SQLite journal per SillyTavern user; graph projection per read."""
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -86,10 +87,27 @@ def projection(events, anchors):
     return facts, used, by_fact
 
 
-def recall(events, viewer, anchors, *, evidence=False):
+def recall(events, viewer, anchors, *, evidence=False, db_file=None, branch=None):
+    facts, _, by_fact = projection(events, anchors)
+    ids = None
+    if db_file is not None and os.getenv("STORY_MEMORY_GRAPH_BACKEND") == "nebula":
+        from graph_backend import optional_facts
+        ids = optional_facts(db_file, branch, events, facts, viewer)
+    if ids is None:
+        ids = local_facts(facts, by_fact, viewer)
+
+    return [
+        {"id": fid, "text": value, "source": origin["source"], "known_via": knowers[viewer]["source"],
+         **({"established_by": origin["id"], "learned_by": knowers[viewer]["id"],
+             **({"private": True} if origin.get("private") else {}),
+             **({"quote": origin["evidence"]} if "evidence" in origin else {})} if evidence else {})}
+        for fid, (value, knowers, origin) in reversed(list(facts.items())) if fid in ids
+    ][:8]
+
+
+def local_facts(facts, by_fact, viewer):
     from semantica.context import ContextGraph
 
-    facts, _, by_fact = projection(events, anchors)
     graph = ContextGraph()
     graph.add_node("character:" + viewer, "Character", viewer)
     for fid, (value, knowers, origin) in facts.items():
@@ -105,14 +123,7 @@ def recall(events, viewer, anchors, *, evidence=False):
             graph.add_node(eid, "StoryEvent", event["kind"], source=event["source"])
             graph.add_edge(eid, node, event["kind"].upper())
     visible = graph.get_neighbors("character:" + viewer, hops=1, relationship_types=["KNOWS"])
-    ids = {node["id"].removeprefix("fact:") for node in visible}
-    return [
-        {"id": fid, "text": value, "source": origin["source"], "known_via": knowers[viewer]["source"],
-         **({"established_by": origin["id"], "learned_by": knowers[viewer]["id"],
-             **({"private": True} if origin.get("private") else {}),
-             **({"quote": origin["evidence"]} if "evidence" in origin else {})} if evidence else {})}
-        for fid, (value, knowers, origin) in reversed(list(facts.items())) if fid in ids
-    ][:8]
+    return {node["id"].removeprefix("fact:") for node in visible}
 
 
 def encode(event):
@@ -167,7 +178,8 @@ def dispatch(db_file, operation, body):
         version = records[-1][3] if records else 0
         if operation in ("recall", "preview"):
             viewer = text(body.get("viewer"), 256)
-            return {"facts": recall(events, viewer, anchors, evidence=operation == "preview")}
+            return {"facts": recall(events, viewer, anchors, evidence=operation == "preview",
+                                    db_file=db_file, branch=branch)}
         if operation == "catalog":
             page = body.get("page", 0)
             require(type(page) is int and 0 <= page <= (MAX_EVENTS - 1) // 24, "Invalid catalog page.")

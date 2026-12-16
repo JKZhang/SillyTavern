@@ -3537,6 +3537,22 @@ function hideStopButton() {
     }
 }
 
+function notifyAcceptedReplyAfterSave(messageId) {
+    const message = chat[messageId];
+    const session = getCurrentChatId();
+    if (!message || !session || message.is_user || message.is_system) return () => {};
+    const owner = selected_group ?? characters[this_chid]?.avatar;
+    const selectedText = message.mes;
+    const swipeId = message.swipe_id;
+    return () => {
+        if (getCurrentChatId() === session && (selected_group ?? characters[this_chid]?.avatar) === owner
+            && chat[messageId] === message && message.mes === selectedText && message.swipe_id === swipeId) {
+            // Never await background model requests on the ordinary generation path.
+            void eventSource.emit(event_types.CHARACTER_REPLY_ACCEPTED, messageId);
+        }
+    };
+}
+
 class StreamingProcessor {
     /**
      * Creates a new streaming processor.
@@ -3812,7 +3828,10 @@ class StreamingProcessor {
         if (!isAborted && power_user.auto_swipe && generatedTextFiltered(text)) {
             return await swipe(null, SWIPE_DIRECTION.RIGHT, { source: SWIPE_SOURCE.AUTO_SWIPE, repeated: true, forceMesId: chat.length - 1 });
         }
+        const notify = !isAborted && !['impersonate', 'quiet'].includes(this.type)
+            ? notifyAcceptedReplyAfterSave(messageId) : null;
         await saveChatConditional();
+        notify?.();
 
         playMessageSound();
     }
@@ -5569,8 +5588,10 @@ export async function Generate(type, { automatic_trigger, force_name2, quiet_pro
             return await swipe(null, SWIPE_DIRECTION.RIGHT, { source: SWIPE_SOURCE.AUTO_SWIPE, repeated: true, forceMesId: chat.length - 1 });
         }
 
+        const notify = !isAborted && !isImpersonate ? notifyAcceptedReplyAfterSave(chat.length - 1) : null;
         console.debug('/api/chats/save called by /Generate');
         await saveChatConditional();
+        notify?.();
         unblockGeneration(type);
         streamingProcessor = null;
 

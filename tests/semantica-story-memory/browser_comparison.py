@@ -21,12 +21,16 @@ FACT = "The brass key is behind the observatory clock. Test clue: observatory-7b
 QUESTION = "Where is the brass key?"
 CAST = ("Detective", "Medic", "Chief")
 GROUP = "4700102"
-BRANCHES = ("WorldInfo", "WorldInfoFiltered", "Graph", "Alternate", "Review")
+BRANCHES = ("WorldInfo", "WorldInfoFiltered", "Graph", "Alternate", "Review", "Auto")
 EXCERPT = "旁白：旧桥在午夜关闭。船长谎称钥匙在河里。医生猜仓库有出口。"
 SUGGESTED = "旧桥在午夜关闭"
 CLAIM = "钥匙在河里"
 SPECULATION = "仓库有出口"
 PRIVATE = "私下口令是青色灯塔-4X"
+AUTO_SEED = "auto-queue-browser-fixture"
+AUTO_REPLY = "旁白：深夜雨停，蓝门已经锁上。"
+AUTO_SWIPE = "旁白：蓝门在雨后重新打开。"
+AUTO_CODE = "蓝门"
 
 
 def dump(value, path):
@@ -58,11 +62,13 @@ def seed(root, stub):
               allow_self_responses=False, activation_strategy=0, generation_mode=0),
          user / "groups" / f"{GROUP}.json")
     for branch in BRANCHES:
-        meta = {"tainted": True, "semantica-story-memory": branch in ("Graph", "Alternate", "Review")}
+        meta = {"tainted": True, "semantica-story-memory": branch in ("Graph", "Alternate", "Review", "Auto")}
         if branch.startswith("WorldInfo"):
             meta["world_info"] = branch
         rows = [dict(chat_metadata=meta, user_name="unused", character_name="unused"),
                 dict(name="Interviewer", is_user=True, is_system=False, send_date="2026-12-16", mes=QUESTION)]
+        if branch == "Auto":
+            rows.append(dict(name="Narrator", is_user=True, is_system=False, mes=AUTO_SEED))
         if branch == "Review":
             rows.extend([dict(name="Narrator", is_user=True, is_system=False, mes="previous-context-marker"),
                          dict(name="Narrator", is_user=True, is_system=False, mes=EXCERPT)])
@@ -92,6 +98,7 @@ def run():
         local = f"http://127.0.0.1:{port.getsockname()[1]}"
     captures = []
     extractions = []
+    release_extraction = threading.Event()
     class CaptureModel(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
@@ -113,13 +120,20 @@ def run():
             content = "Noted."  # Never repeat a clue into the shared chat.
             if any("Review only the selected excerpt" in str(entry.get("content")) for entry in body["messages"]):
                 extractions.append(body["messages"])
-                content = json.dumps([
-                    {"classification": "confirmed", "text": SUGGESTED, "quote": SUGGESTED},
-                    {"classification": "claim", "text": CLAIM, "quote": CLAIM},
-                    {"classification": "speculation", "text": SPECULATION, "quote": SPECULATION},
-                ], ensure_ascii=False)
+                excerpts = [entry.get("content") for entry in body["messages"] if entry.get("role") == "user"]
+                if excerpts in ([AUTO_REPLY], [AUTO_SWIPE]):
+                    release_extraction.wait(timeout=30)
+                    content = json.dumps([{"classification": "confirmed", "text": AUTO_CODE, "quote": AUTO_CODE}], ensure_ascii=False)
+                else:
+                    content = json.dumps([
+                        {"classification": "confirmed", "text": SUGGESTED, "quote": SUGGESTED},
+                        {"classification": "claim", "text": CLAIM, "quote": CLAIM},
+                        {"classification": "speculation", "text": SPECULATION, "quote": SPECULATION},
+                    ], ensure_ascii=False)
             else:
                 captures.append(body)
+                if any(AUTO_SEED in str(entry.get("content")) for entry in body["messages"]):
+                    content = AUTO_REPLY
             self.reply({"id": "fixture", "model": "capture", "object": "chat.completion",
                         "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
                                      "finish_reason": "stop"}]})
@@ -135,10 +149,13 @@ def run():
         stub = f"http://127.0.0.1:{model.server_port}/v1"
         seed(data, stub)
         log = tmp / "st.log"
+        env = os.environ.copy()
+        env.pop("SEMANTICA_STORY_DECISION_CONFIG", None)
+        env.pop("STORY_MEMORY_GRAPH_BACKEND", None)
         with log.open("w") as output:
             server = subprocess.Popen(["node", "server.js", "--configPath", str(config), "--dataRoot", str(data),
                                        "--port", local.rsplit(":", 1)[1], "--browserLaunchEnabled", "false"],
-                                      cwd=REPO, stdout=output, stderr=subprocess.STDOUT)
+                                      cwd=REPO, env=env, stdout=output, stderr=subprocess.STDOUT)
         try:
             for _ in range(90):
                 try:
@@ -317,6 +334,9 @@ def run():
                 assert editor.get_by_text("Speculation", exact=True).count() == 1
                 assert editor.get_by_text("Review this candidate", exact=True).count() == 1
                 assert catalog() == [], "Extraction must not write candidates"
+                editor.evaluate("""node => [...node.querySelectorAll('button')].find(
+                    b => b.textContent === 'Ask decision model about this candidate').click()""")
+                notice("No Semantica decision model is configured.")
                 click_editor("Review this candidate")
                 set_editor("input[value='Detective.png']", True)
                 click_editor("Preview audience changes")
@@ -374,6 +394,66 @@ def run():
                 open_branch(private_branch)
                 generate("private scene / retained in child", "Chief", True, marker=PRIVATE)
                 print("v0.4 browser: exact extraction excerpt, no automatic writes, reviewed edits, private journal, independent fork")
+                open_branch("Auto")
+                before_auto = len(extractions)
+                generate("automatic drafts off by default", "Detective", False)
+                assert len(extractions) == before_auto and catalog() == []
+                set_editor("input[aria-label='Automatically draft from accepted replies']", True, "change")
+                try:
+                    # The provider intentionally waits; chat generation must finish without it.
+                    generate("automatic drafts opted in", "Detective", False)
+                    editor.get_by_text(re.compile(r"Message \d+ · Extracting")).wait_for(state="attached")
+                    assert catalog() == [], "Background drafts cannot be published automatically"
+                finally:
+                    release_extraction.set()
+                editor.get_by_text(re.compile(r"Message \d+ · Ready for review")).wait_for(state="attached")
+                assert len(extractions) == before_auto + 1
+                assert [entry["content"] for entry in extractions[-1] if entry["role"] == "user"] == [AUTO_REPLY]
+                page.evaluate("""async () => {
+                    const c = SillyTavern.getContext();
+                    await c.eventSource.emit(c.eventTypes.CHARACTER_REPLY_ACCEPTED, c.chat.length - 1);
+                }""")
+                page.wait_for_timeout(220)
+                assert len(extractions) == before_auto + 1, "Duplicate accepted event must not trigger another provider call"
+                click_editor("Open background drafts")
+                click_editor("Reject candidate")
+                assert catalog() == []
+                editor.get_by_text(re.compile(r"Message \d+ · No candidates")).wait_for(state="attached")
+                page.evaluate("""async text => {
+                    const c = SillyTavern.getContext();
+                    const i = c.chat.length - 1;
+                    const msg = c.chat[i];
+                    msg.swipes ??= [msg.mes];
+                    msg.swipes.push(text);
+                    msg.swipe_id = msg.swipes.length - 1;
+                    msg.mes = text;
+                    await c.eventSource.emit(c.eventTypes.MESSAGE_SWIPED, i);
+                }""", AUTO_SWIPE)
+                editor.get_by_text(re.compile(r"Message \d+ · Ready for review")).wait_for(state="attached")
+                assert len(extractions) == before_auto + 2
+                assert [entry["content"] for entry in extractions[-1] if entry["role"] == "user"] == [AUTO_SWIPE]
+                click_editor("Open background drafts")
+                click_editor("Review this candidate")
+                set_editor("input[value='Detective.png']", True)
+                click_editor("Preview audience changes")
+                notice("Nothing saved. Check the audience and publish when ready.")
+                assert catalog() == []
+                click_editor("Publish reviewed event")
+                notice("Story event published.")
+                assert [item["text"] for item in catalog()] == [AUTO_CODE]
+                editor.get_by_text(re.compile(r"Message \d+ · No candidates")).wait_for(state="attached")
+                page.evaluate("""async () => {
+                    const c = SillyTavern.getContext();
+                    const i = c.chat.length - 1;
+                    c.chat[i].mes = 'The swipe was edited';
+                    await c.eventSource.emit(c.eventTypes.MESSAGE_EDITED, i);
+                }""")
+                editor.get_by_text("Background draft queue (0)", exact=True).wait_for(state="attached")
+                assert catalog() == [], "An edited source must invalidate the already published anchored fact"
+                auto_branch = page.evaluate("async () => (await import('/scripts/bookmarks.js')).branchChat(0)")
+                page.wait_for_function("name => SillyTavern.getContext().getCurrentChatId() === name", arg=auto_branch)
+                assert not editor.locator("input[aria-label='Automatically draft from accepted replies']").evaluate("(box) => box.checked")
+                print("v0.7 browser: nonblocking accepted-reply extraction, dedup, reject, edit, swipe and branch isolation; decision is off by default")
                 chromium.close()
         except Exception:
             print(re.sub(r"\x1b\[[0-9;]*m", "", log.read_text())[-8000:])

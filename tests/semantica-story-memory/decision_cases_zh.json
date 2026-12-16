@@ -1,0 +1,58 @@
+[
+  {
+    "id": "zh-01",
+    "evidence": {
+      "quote": "旁白：塔门已在清晨关闭。",
+      "candidate": "塔门在清晨关闭。"
+    },
+    "classification": "confirmed",
+    "conflict": null
+  },
+  {
+    "id": "zh-02",
+    "evidence": {
+      "quote": "船长谎称钥匙在河里。",
+      "candidate": "钥匙在河里。"
+    },
+    "classification": "claim",
+    "conflict": null
+  },
+  {
+    "id": "zh-03",
+    "evidence": {
+      "quote": "医生猜仓库有出口。",
+      "candidate": "仓库有出口。"
+    },
+    "classification": "speculation",
+    "conflict": null
+  },
+  {
+    "id": "zh-04",
+    "evidence": {
+      "quote": "不知是谁说门也许没开。",
+      "candidate": "塔门在中午开了。"
+    },
+    "classification": "uncertain",
+    "conflict": null
+  },
+  {
+    "id": "zh-05",
+    "evidence": {
+      "quote": "旁白：午夜钟楼上的钟没有响。",
+      "candidate": "午夜钟楼上的钟没有响。",
+      "existing": "同一天午夜钟楼上的钟响了。"
+    },
+    "classification": "confirmed",
+    "conflict": "yes"
+  },
+  {
+    "id": "zh-06",
+    "evidence": {
+      "quote": "旁白：青鸟住在北塔。",
+      "candidate": "青鸟住在北塔。",
+      "existing": "北塔有一扇红门。"
+    },
+    "classification": "confirmed",
+    "conflict": "no"
+  }
+]

@@ -4,7 +4,9 @@ on:
     branches: [feat/semantica-story-memory]
     paths:
       - 'public/scripts/extensions/semantica-story-memory/**'
+      - 'public/script.js'
       - 'public/scripts/bookmarks.js'
+      - 'public/scripts/events.js'
       - 'plugins/semantica-story-memory/**'
       - 'tests/semantica-story-memory/**'
       - 'package-lock.json'
@@ -13,7 +15,9 @@ on:
   pull_request:
     paths:
       - 'public/scripts/extensions/semantica-story-memory/**'
+      - 'public/script.js'
       - 'public/scripts/bookmarks.js'
+      - 'public/scripts/events.js'
       - 'plugins/semantica-story-memory/**'
       - 'tests/semantica-story-memory/**'
       - 'package-lock.json'

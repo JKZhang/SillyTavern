@@ -4,6 +4,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 : "${SEMANTICA_STORY_PYTHON:?Set SEMANTICA_STORY_PYTHON to the absolute path of a Python with the pinned Semantica installed}"
 export SEMANTICA_STORY_PYTHON
+# A standard regression never contacts an operator's configured real provider or graph.
+unset SEMANTICA_STORY_DECISION_CONFIG STORY_MEMORY_GRAPH_BACKEND STORY_MEMORY_TEST_NEBULA
 PY=${ST_BROWSER_PYTHON:-python3}
 work=$(mktemp -d)
 server=''
@@ -15,9 +17,11 @@ cleanup() {
     rm -rf "$work"
 }
 trap cleanup EXIT
-node_modules/.bin/eslint public/scripts/bookmarks.js public/scripts/extensions/semantica-story-memory/{index,composer,extract}.js
-node --experimental-vm-modules --test tests/semantica-story-memory/extract.test.mjs
+node_modules/.bin/eslint public/script.js public/scripts/{bookmarks,events}.js public/scripts/extensions/semantica-story-memory/{index,composer,extract,auto-drafts}.js
+node --experimental-vm-modules --test tests/semantica-story-memory/{extract,auto-drafts}.test.mjs
 "$PY" tests/semantica-story-memory/test_backup.py -v
+"$SEMANTICA_STORY_PYTHON" tests/semantica-story-memory/test_decision.py -v
+"$SEMANTICA_STORY_PYTHON" tests/semantica-story-memory/test_graph_backend.py -v
 port=$("$PY" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 sed -e 's/enableServerPlugins: false/enableServerPlugins: true/' \
     -e 's/enableServerPluginsAutoUpdate: true/enableServerPluginsAutoUpdate: false/' \
