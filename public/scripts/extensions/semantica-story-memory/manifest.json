@@ -1,0 +1,9 @@
+{
+    "display_name": "Semantica Story Memory",
+    "loading_order": 140,
+    "requires": [],
+    "generate_interceptor": "semanticaStoryMemoryIntercept",
+    "js": "index.js",
+    "version": "0.1.0",
+    "hooks": { "activate": "init", "disable": "dispose" }
+}

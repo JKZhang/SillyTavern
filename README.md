@@ -2,6 +2,10 @@
 
 LLM Frontend for Power Users
 
+## Fork preview
+
+[Semantica Story Memory](docs/semantica-story-memory.md) adds opt-in, character- and branch-scoped story facts.
+
 ## Resources
 
 - GitHub: <https://github.com/SillyTavern/SillyTavern>
