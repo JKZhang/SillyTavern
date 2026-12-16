@@ -158,13 +158,24 @@ def run():
                     page.wait_for_function("branch => SillyTavern.getContext().getCurrentChatId() === branch", arg=branch)
 
                 def publish(events):
-                    page.evaluate("""async ([events, id]) => {
-                        const ctx = SillyTavern.getContext();
-                        const response = await fetch('/api/plugins/semantica-story-memory/append', {
-                            method: 'POST', headers: ctx.getRequestHeaders(), body: JSON.stringify({
-                                scope: ['group', id, ctx.getCurrentChatId()], events }) });
-                        if (!response.ok) throw Error(await response.text());
-                    }""", [events, GROUP])
+                    # Exercise the real panel, including accepted-message anchoring.
+                    panel = page.locator("details").filter(has=page.get_by_text("Semantica Story Memory", exact=True))
+                    panel.evaluate("(details) => details.open = true")
+                    panel.evaluate("""(details, events) => {
+                        details.querySelector('textarea').value = JSON.stringify(events);
+                        [...details.querySelectorAll('button')].find(x => x.textContent === 'Publish confirmed events').click();
+                    }""", events)
+                    page.get_by_text(f"Published {len(events)} new event(s).", exact=True).wait_for(state="attached")
+
+                def preview(avatar):
+                    page.evaluate("""avatar => {
+                        const details = [...document.querySelectorAll('details')].find(
+                            node => node.querySelector(':scope > summary')?.textContent === 'Semantica Story Memory');
+                        const select = details.querySelector('select');
+                        select.value = avatar;
+                        select.dispatchEvent(new Event('change'));
+                        [...details.querySelectorAll('button')].find(x => x.textContent === 'Preview known facts').click();
+                    }""", avatar)
 
                 def generate(label, role, expected):
                     before = len(captures)
@@ -200,6 +211,39 @@ def run():
                 open_branch("Alternate")
                 for role in CAST:
                     generate("sibling branch", role, False)
+                open_branch("Graph")
+                branch = page.evaluate("""async () => {
+                    return await (await import('/scripts/bookmarks.js')).branchChat(0);
+                }""")
+                assert branch and branch.startswith("Graph - Branch #"), branch
+                page.wait_for_function("branch => SillyTavern.getContext().getCurrentChatId() === branch", arg=branch)
+                assert page.evaluate("SillyTavern.getContext().chatMetadata['semantica-story-memory']") is True
+                preview("Chief.png")
+                page.get_by_text("No confirmed facts available.", exact=True).wait_for(state="attached")
+                for role in CAST:
+                    generate("real fork before child disclosure", role, role != "Chief")
+                publish([dict(id="child-share", kind="share", fact="key", revision="turn8",
+                              knowers=["Chief.png"], source="child-only disclosure")])
+                preview("Chief.png")
+                page.get_by_text("Established: turn8 [turn8] · Learned: child-only disclosure [child-share]", exact=True).wait_for(state="attached")
+                generate("real fork after child disclosure", "Chief", True)
+                open_branch("Graph")
+                preview("Chief.png")
+                page.get_by_text("Established: turn8 [turn8] · Learned: turn30 [turn30]", exact=True).wait_for(state="attached")
+                publish([dict(id="parent-cancel", kind="retract", fact="key", revision="turn8", source="parent-only retraction")])
+                generate("parent after parent-only retraction", "Chief", False)
+                open_branch(branch)
+                generate("fork after parent-only retraction", "Chief", True)
+                # If the memory plugin is unavailable, native branching remains usable and fails closed.
+                open_branch("Graph")
+                fork_url = "**/api/plugins/semantica-story-memory/fork"
+                page.route(fork_url, lambda route: route.fulfill(status=503, json={"error": "test-only unavailable"}))
+                fallback = page.evaluate("async () => (await import('/scripts/bookmarks.js')).branchChat(0)")
+                page.unroute(fork_url)
+                assert fallback and fallback != branch
+                page.wait_for_function("name => SillyTavern.getContext().getCurrentChatId() === name", arg=fallback)
+                assert page.evaluate("SillyTavern.getContext().chatMetadata['semantica-story-memory']") is False
+                generate("native fork with snapshot service unavailable", "Detective", False)
                 chromium.close()
         except Exception:
             print(re.sub(r"\x1b\[[0-9;]*m", "", log.read_text())[-8000:])

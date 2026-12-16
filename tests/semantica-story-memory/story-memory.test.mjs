@@ -174,3 +174,59 @@ test('regression: changing the accepted text while recall is in flight invalidat
     assert.equal(oldFilter(), false);
     assert.equal(h.context.prompt, '');
 });
+
+test('fork is an atomic, idempotent prefix snapshot; evidence and future writes stay branch-local', async () => {
+    const h = await harness('fork-' + crypto.randomUUID());
+    const scope = h.scope();
+    const target = [...scope.slice(0, 2), scope[2] + '-branch', crypto.randomUUID()];
+    const next = [...scope.slice(0, 2), scope[2] + '-nested', crypto.randomUUID()];
+    const [early, late, alternative] = ['a', 'b', 'c'].map(ch => ch.repeat(64));
+    const establish = { id: 'first', kind: 'establish', fact: 'key', text: secret,
+        knowers: ['detective.png'], source: 'First turn', anchor: early };
+    const share = { id: 'later', kind: 'share', fact: 'key', revision: 'first',
+        knowers: ['chief.png'], source: 'Later parent turn', anchor: late };
+    const future = { ...establish, id: 'late-unanchored', fact: 'unanchored', anchor: null };
+    const legacy = { ...future, id: 'legacy', fact: 'unknown-position' };
+    const read = (scope, viewer, anchors, op = 'recall') => h.req(op, { scope, viewer, anchors });
+    assert.equal((await h.req('append', { scope, events: [legacy] }))[0], 200);
+    assert.equal((await h.req('append', { scope, anchors: [early], events: [establish] }))[0], 200);
+    assert.equal((await h.req('append', { scope, anchors: [early, late], events: [share, future] }))[0], 200);
+    const body = { scope, target, anchors: [early] };
+    assert.deepEqual(await h.req('fork', body), [200, { copied: 1, skipped_unpositioned: 1 }]);
+    assert.deepEqual(await h.req('fork', body), [200, { copied: 1, skipped_unpositioned: 1 }]);
+    assert.equal((await h.req('fork', { ...body, anchors: [early, late] }))[0], 400);
+    assert.deepEqual(await read(target, 'chief.png', [early]), [200, { facts: [] }]);
+    assert.deepEqual(await read(target, 'detective.png', [early], 'preview'), [200, { facts: [
+        { id: 'key', text: secret, source: 'First turn', known_via: 'First turn', established_by: 'first', learned_by: 'first' },
+    ] }]);
+    const childShare = { ...share, id: 'child-share', anchor: alternative, source: 'Child turn' };
+    assert.equal((await h.req('append', { scope: target, anchors: [early, alternative], events: [childShare] }))[0], 200);
+    const parentCancel = { id: 'cancel', kind: 'retract', fact: 'key', revision: 'first', anchor: late };
+    assert.equal((await h.req('append', { scope, anchors: [early, late], events: [parentCancel] }))[0], 200);
+    assert.deepEqual(await read(scope, 'chief.png', [early, late]), [200, { facts: [] }]);
+    assert.deepEqual(await read(target, 'chief.png', [early, alternative], 'preview'), [200, { facts: [
+        { id: 'key', text: secret, source: 'First turn', known_via: 'Child turn', established_by: 'first', learned_by: 'child-share' },
+    ] }]);
+    assert.deepEqual(await h.req('fork', { scope: target, target: next, anchors: [early, alternative] }),
+        [200, { copied: 2, skipped_unpositioned: 0 }]);
+    assert.equal((await read(next, 'chief.png', [early, alternative]))[1].facts.length, 1);
+    assert.deepEqual(await read(next, 'chief.png', [early, late]), [200, { facts: [] }]);
+    assert.deepEqual(await read([...target.slice(0, 3), crypto.randomUUID()], 'detective.png', [early]),
+        [200, { facts: [] }], 'Recreating a chat under the same name cannot recover an orphan snapshot');
+});
+
+test('fork rejects a different group or occupied scope and excludes an alternative message digest', async () => {
+    const h = await harness('swipe-fork-' + crypto.randomUUID());
+    const scope = h.scope();
+    const anchor = '1'.repeat(64);
+    const event = { id: 'original', kind: 'establish', fact: 'key', text: secret, anchor,
+        knowers: ['detective.png'] };
+    assert.equal((await h.req('append', { scope, anchors: [anchor], events: [event] }))[0], 200);
+    const destination = ['group', scope[1], 'branch-' + crypto.randomUUID(), crypto.randomUUID()];
+    assert.equal((await h.req('fork', { scope, target: ['group', 'wrong-owner', ...destination.slice(2)], anchors: [anchor] }))[0], 400);
+    assert.equal((await h.req('append', { scope: destination, anchors: [anchor], events: [event] }))[0], 200);
+    assert.equal((await h.req('fork', { scope, target: destination, anchors: [anchor] }))[0], 400);
+    destination[3] = crypto.randomUUID();
+    assert.deepEqual(await h.req('fork', { scope, target: destination, anchors: ['2'.repeat(64)] }),
+        [200, { copied: 0, skipped_unpositioned: 0 }]);
+});

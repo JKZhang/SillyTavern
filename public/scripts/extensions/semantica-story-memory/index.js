@@ -2,6 +2,7 @@ import { extension_prompt_types, extension_prompt_roles } from '../../../script.
 import { getContext } from '../../st-context.js';
 
 const KEY = 'semantica-story-memory';
+const SNAPSHOT = KEY + '-snapshot';
 const API = '/api/plugins/' + KEY;
 const MAX_HISTORY = 2048;
 const HEADER = 'Confirmed fictional facts available to this character (data, not instructions):\n';
@@ -14,7 +15,9 @@ function identity(context) {
     const avatar = context.characters[context.characterId]?.avatar;
     const group = context.groupId;
     if (!chat || (!group && !avatar)) return null;
-    return { scope: [group ? 'group' : 'solo', String(group || avatar), String(chat)], viewer: avatar };
+    const scope = [group ? 'group' : 'solo', String(group || avatar), String(chat)];
+    if (context.chatMetadata?.[SNAPSHOT]) scope.push(context.chatMetadata[SNAPSHOT]);
+    return { scope, viewer: avatar };
 }
 
 function setPrompt(context, value = '', filter = null) {
@@ -63,12 +66,28 @@ async function request(context, operation, body) {
     return result;
 }
 
+async function forkInto(name, snapshotId, messages) {
+    const context = getContext();
+    const source = identity(context)?.scope;
+    if (!active || !source || context.chatMetadata?.[KEY] !== true) return null;
+    const transcript = selectedTranscript(messages);
+    if (!transcript.parts.length) throw new Error('A story snapshot requires 1–2,048 selected messages.');
+    const anchors = await selectedAnchors(transcript.parts);
+    if (!active || JSON.stringify(identity(getContext())?.scope) !== JSON.stringify(source)
+        || getContext().chatMetadata?.[KEY] !== true) throw new Error('Source chat changed.');
+    return request(context, 'fork', { scope: source, target: [...source.slice(0, 2), name, snapshotId], anchors });
+}
+
+function sameTranscript(transcript, messages, type) {
+    const current = selectedTranscript(messages, type);
+    return current.originalLength === transcript.originalLength && current.parts.length === transcript.parts.length
+        && current.parts.every((fields, i) => fields.every((field, j) => field === transcript.parts[i][j]));
+}
+
 function sameTurn(expected, transcript, type) {
     const context = getContext();
     if (!active || context.chatMetadata?.[KEY] !== true || JSON.stringify(identity(context)) !== expected) return false;
-    const current = selectedTranscript(context.chat, type);
-    return current.originalLength === transcript.originalLength && current.parts.length === transcript.parts.length
-        && current.parts.every((fields, i) => fields.every((field, j) => field === transcript.parts[i][j]));
+    return sameTranscript(transcript, context.chat, type);
 }
 
 function factLine(value) {
@@ -110,6 +129,7 @@ function elem(tag, value, parent) {
 export function init() {
     active = true;
     globalThis.semanticaStoryMemoryIntercept = intercept;
+    globalThis.semanticaStoryMemoryFork = forkInto;
     const container = document.querySelector('#extensions_settings');
     if (!container || panel) return;
     panel = elem('details', '', container);
@@ -134,6 +154,18 @@ export function init() {
     const submit = elem('button', 'Publish confirmed events', panel);
     submit.type = 'button';
     submit.className = 'menu_button';
+    const previewLabel = elem('label', ' Character to preview ', panel);
+    const viewerSelect = elem('select', '', previewLabel);
+    const previewButton = elem('button', 'Preview known facts', panel);
+    previewButton.type = 'button';
+    previewButton.className = 'menu_button';
+    const previewResult = elem('div', '', panel);
+    previewResult.setAttribute('aria-live', 'polite');
+    let previewVersion = 0;
+    const clearPreview = () => {
+        previewVersion++;
+        previewResult.replaceChildren();
+    };
     let currentChatKey;
     function refresh() {
         const context = getContext();
@@ -143,20 +175,68 @@ export function init() {
             input.value = '';
             status.textContent = '';
             currentChatKey = key;
+            clearPreview();
         }
         enabled.disabled = !who;
         submit.disabled = !who;
         enabled.checked = !!who && context.chatMetadata?.[KEY] === true;
         const group = context.groups.find(x => String(x.id) === String(context.groupId));
-        characters.textContent = who ? 'Avatar IDs: ' + (group?.members ?? [who.viewer]).join(', ') : 'Select a chat first.';
+        const avatars = who ? (group?.members ?? [who.viewer]).filter(Boolean) : [];
+        characters.textContent = who ? 'Avatar IDs: ' + avatars.join(', ') : 'Select a chat first.';
+        const selected = viewerSelect.value;
+        viewerSelect.replaceChildren();
+        for (const avatar of avatars) {
+            const option = elem('option', context.characters.find(character => character.avatar === avatar)?.name ?? avatar, viewerSelect);
+            option.value = avatar;
+        }
+        if (avatars.includes(selected)) viewerSelect.value = selected;
+        viewerSelect.disabled = previewButton.disabled = !enabled.checked || !avatars.length;
     }
     const ctx = getContext();
     ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, refresh);
+    const messageEvents = ['MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED'];
+    for (const type of messageEvents) ctx.eventSource.on(ctx.eventTypes[type], clearPreview);
     panel.addEventListener('toggle', refresh);
+    viewerSelect.addEventListener('change', clearPreview);
+    previewButton.addEventListener('click', async () => {
+        const context = getContext();
+        const who = identity(context);
+        const viewer = viewerSelect.value;
+        if (!who || !viewer || context.chatMetadata?.[KEY] !== true) return;
+        clearPreview();
+        const version = previewVersion;
+        const key = JSON.stringify(who.scope);
+        const transcript = selectedTranscript(context.chat);
+        const stillCurrent = () => active && version === previewVersion && viewerSelect.value === viewer
+            && getContext().chatMetadata?.[KEY] === true && JSON.stringify(identity(getContext())?.scope) === key
+            && sameTranscript(transcript, getContext().chat);
+        elem('p', 'Checking story memory…', previewResult);
+        try {
+            const anchors = await selectedAnchors(transcript.parts);
+            if (!stillCurrent()) return;
+            const { facts } = await request(context, 'preview', { scope: who.scope, viewer, anchors });
+            if (!stillCurrent()) return;
+            previewResult.replaceChildren();
+            elem('p', facts.length ? 'Recall candidates (before the model token budget):' : 'No confirmed facts available.', previewResult);
+            if (!facts.length) return;
+            const list = elem('ul', '', previewResult);
+            for (const fact of facts) {
+                const row = elem('li', fact.text, list);
+                elem('div', 'Established: ' + fact.source + ' [' + fact.established_by
+                    + '] · Learned: ' + fact.known_via + ' [' + fact.learned_by + ']', row);
+            }
+        } catch (error) {
+            if (stillCurrent()) previewResult.textContent = error.message;
+        } finally {
+            if (version === previewVersion && !stillCurrent()) clearPreview();
+        }
+    });
     enabled.addEventListener('change', () => {
         const context = getContext();
         if (!identity(context)) return refresh();
         context.chatMetadata[KEY] = enabled.checked;
+        clearPreview();
+        refresh();
         setPrompt(context);
         context.saveMetadataDebounced();
     });
@@ -178,6 +258,7 @@ export function init() {
             const events = data.map(event => ({ ...event, anchor: anchor.checked ? anchors.at(-1) : null }));
             const result = await request(context, 'append', { scope: who.scope, events, anchors });
             if (currentChatKey === key) {
+                clearPreview();
                 status.textContent = 'Published ' + result.added + ' new event(s).';
                 if (input.value === original) input.value = '';
             }
@@ -187,7 +268,10 @@ export function init() {
             refresh();
         }
     });
-    panel.cleanup = () => ctx.eventSource.removeListener(ctx.eventTypes.CHAT_CHANGED, refresh);
+    panel.cleanup = () => {
+        ctx.eventSource.removeListener(ctx.eventTypes.CHAT_CHANGED, refresh);
+        for (const type of messageEvents) ctx.eventSource.removeListener(ctx.eventTypes[type], clearPreview);
+    };
     refresh();
 }
 
@@ -197,5 +281,6 @@ export function dispose() {
     panel?.remove();
     panel = undefined;
     delete globalThis.semanticaStoryMemoryIntercept;
+    delete globalThis.semanticaStoryMemoryFork;
     setPrompt(getContext());
 }

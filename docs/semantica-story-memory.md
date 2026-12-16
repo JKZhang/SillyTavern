@@ -1,4 +1,4 @@
-# Semantica Story Memory (v0.1)
+# Semantica Story Memory (v0.1.2)
 
 SillyTavern owns the conversation and generation; Semantica supplies confirmed
 fictional facts for the active character. This is an opt-in, local prototype.
@@ -49,10 +49,10 @@ Use a neutral source message and ask each character: “Where is the brass key?�
 - The detective and medic should receive the fact in their assembled context;
   the chief should receive no injection.
 - Publish the event below and ask the chief again. The chief now receives it.
-- Create a new chat or use SillyTavern's chat branching command and enable memory
-  in that chat. Events from the original chat are not inherited in this version.
-  To test swipes within one chat, change the anchored source message and check
-  that its event and any dependent disclosures no longer apply.
+- Once the chief learns the fact, use **Create Branch** on the earlier
+  message, or run `/branch-create 0` if that message is the first one. The
+  detective and medic remember the fact in the branch, but the chief does not.
+  Use **Preview known facts** to check this without generating a reply.
 
 ```json
 [
@@ -80,18 +80,44 @@ World Info also supports filtering; the point of the graph is to derive
 visibility from explicit disclosure and revision events, not to claim that
 World Info has no controls.
 
+## Branch snapshots and recall preview
+
+- In an opted-in chat, **Create Branch** (including the slash command and
+  selected swipe) copies an independent journal for the accepted message prefix.
+  A revision, disclosure, or retraction positioned after the fork is not copied.
+  Afterward, publishing on one timeline cannot affect the other. Forking a
+  child again takes a new snapshot of that child. Taking a **Checkpoint**,
+  importing a chat, and starting a plain new chat do not copy a journal.
+- The fork point is a **message position**, not a wall-clock timestamp. New
+  publications carry the latest selected message digest at publication time, even
+  if marked branch-level. Legacy events with a source anchor use that anchor;
+  legacy unanchored events and events published with no usable message position
+  stay in their original chat and are skipped rather than guessed.
+- The child journal is copied in one SQLite transaction. It uses a fresh chat
+  ID in addition to the chat name, so a failed chat save cannot accidentally
+  attach a prepared snapshot to a future chat reusing that name. If copying fails,
+  the native branch still opens with memory disabled; return to the source to retry.
+  Existing journals are not rewritten. The snapshot is local, not included in
+  JSONL export, and its scope does not follow a chat rename.
+- Choose a character in the extension panel and click **Preview known facts**.
+  It shows the same recall candidates as normal generation before token trimming,
+  their establishing event and how the selected character learned them. It
+  does not call a language model, edit memory, or cover other prompt sources.
+
 ## Wiring and limits
 
 | Step | Input → output | Direction |
 | --- | --- | --- |
 | Publish | Confirmed events, current chat scope, SHA-256 prefixes of accepted messages → append count | Browser pushes to an authenticated same-origin ST plugin |
+| Fork | Source / child scope and selected prefix digests → independent bounded journal | Browser pushes a snapshot request during native branch creation |
+| Preview | Chat, selected character, and message digests → recall candidates with event IDs and sources | Browser pulls on demand, no model call |
 | Recall | Chat scope, active speaker avatar and currently selected message prefixes → active known facts with source and disclosure source | Browser pulls at generation time |
 | Inject | Visible fact text and token budget → one ST extension prompt fragment | Browser calls ST's prompt API; ST sends its normal model request |
 
 The server derives the user data directory from SillyTavern rather than the
 request body. SQLite stores the per-user journal; a Semantica `ContextGraph`
 projects `Character —KNOWS→ Fact` and event provenance. Different chat IDs
-never share a journal stream. Anchored messages are represented by hashes, not
+never share a live journal stream. Anchored messages are represented by hashes, not
 sent as raw history; edits/deletions/alternative swipes invalidate affected
 hashes. Chats above 2,048 messages do not use message-anchored facts. No stale
 fragment is reused if the lookup fails. The graph fragment is not searched by
@@ -101,8 +127,7 @@ This is prompt scoping for **fictional characters**, not an access control
 system for real users or a guarantee about model text. Anyone who can edit
 the same ST account can inspect its fictional facts. The addon cannot remove
 secrets present in existing history, lorebooks, or other extensions. No
-automatic extraction, model decisions, branch inheritance or graph database
-deployment. Back up or remove the separate
+automatic extraction, model decisions or graph database deployment. Back up or remove the separate
 `semantica-story-memory.sqlite3` file in the ST user data directory when needed.
 Deleting/readjusting a chat is not physical deletion of its journal.
 
@@ -135,7 +160,7 @@ executable path instead. The script starts a temporary SillyTavern instance,
 loads three synthetic character cards and fresh group-chat fixtures, and
 captures the **actual model-adapter request** at a loopback-only mock provider.
 It exercises unfiltered World Info, native per-character World Info filtering,
-graph recall before and after disclosure, and a sibling chat. The mock always
+graph recall before and after disclosure, a fresh sibling chat, and a native fork with separate writes and recall preview. The mock always
 returns neutral text to avoid introducing the secret into shared history. No
 external provider is called; this measures whether the fact reaches the model
 input, not how a real model would answer.
@@ -146,8 +171,7 @@ Changing an anchored message while recall is in flight invalidates the old
 fragment. The message digest encoding is unchanged from v0.1.
 
 Observed against SillyTavern 1.19.1, Semantica pinned above, and headless Chromium
-on the local fixture (13 captured requests; six separate HTTP integration tests
-also passed):
+on the local fixture:
 
 | Condition | Detective | Medic | Chief |
 | --- | --- | --- | --- |
@@ -156,6 +180,11 @@ also passed):
 | Graph, before disclosure | Included | Included | Omitted |
 | Graph, after publishing disclosure to Chief | Not rerun | Not rerun | Included |
 | Graph, sibling chat without a confirmed event | Omitted | Omitted | Omitted |
+| Native fork from before the Chief disclosure | Included | Included | Omitted |
+| Fork after a separate disclosure to the Chief | Not rerun | Not rerun | Included |
+| Parent after its own retraction | Not rerun | Not rerun | Omitted |
+| Fork after that same parent retraction | Not rerun | Not rerun | Included |
+| Native fork when snapshot service is unavailable | Omitted | Not rerun | Not rerun |
 
 Static World Info filtering is sufficient for a fixed audience. The graph is
 useful when the audience changes as a consequence of explicitly recorded story

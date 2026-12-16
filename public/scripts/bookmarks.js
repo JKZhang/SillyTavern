@@ -45,6 +45,7 @@ import {
 } from './utils.js';
 
 const bookmarkNameToken = 'Checkpoint #';
+const storyMemoryKey = 'semantica-story-memory';
 
 /**
  * Gets the names of existing chats for the current character or group.
@@ -197,6 +198,10 @@ export async function createBranch(mesId, { swipeId = null } = {}) {
 
     const lastMes = chat[mesId];
     const mainChatName = (getCurrentChatDetails()).sessionName;
+    const originalChat = chat;
+    const originalOwner = selected_group ?? characters[this_chid]?.avatar;
+    const isSourceChat = () => chat === originalChat && (selected_group ?? characters[this_chid]?.avatar) === originalOwner
+        && getCurrentChatDetails().sessionName === mainChatName && chat[mesId] === lastMes;
     // Mint a fresh integrity slug so the branch is distinguishable from its parent (#5942)
     const newMetadata = { main_chat: mainChatName, integrity: uuidv4() };
     const selectedSwipeId = swipeId === null ? null : Number(swipeId);
@@ -214,6 +219,7 @@ export async function createBranch(mesId, { swipeId = null } = {}) {
         return `${cleanName} - Branch #${i}`;
     }
     const existingChats = await getExistingChatNames();
+    if (!isSourceChat()) return;
     const name = getUniqueName(mainChatName, (x) => existingChats.includes(x), { nameBuilder: buildBranchName, startIndex: 1 });
     if (!name) {
         console.error('Could not generate a unique branch name.');
@@ -227,6 +233,24 @@ export async function createBranch(mesId, { swipeId = null } = {}) {
         return;
     }
 
+    if (chat_metadata[storyMemoryKey] === true) {
+        // Key the copied journal by the fresh chat integrity slug as well as its name.
+        // If the subsequent chat save fails, a later branch reusing the name cannot load that orphan snapshot.
+        newMetadata[storyMemoryKey + '-snapshot'] = newMetadata.integrity;
+        newMetadata[storyMemoryKey] = false;
+        try {
+            const result = await globalThis.semanticaStoryMemoryFork?.(name, newMetadata.integrity, branchChatSnapshot);
+            if (result) {
+                newMetadata[storyMemoryKey] = true;
+                if (result.skipped_unpositioned) {
+                    toastr.info('Older story events without a message position were not inherited.', 'Semantica Story Memory');
+                }
+            }
+        } catch {
+            toastr.warning('The branch will open with story memory disabled. Return to the source chat to retry.', 'Semantica Story Memory');
+        }
+        if (!isSourceChat()) return;
+    }
     if (selected_group) {
         await saveGroupBookmarkChat(selected_group, name, newMetadata, mesId, branchChatSnapshot);
     } else {
