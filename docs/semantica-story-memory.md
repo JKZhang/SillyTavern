@@ -118,3 +118,46 @@ The tests load the actual addon code in a test harness with minimal host
 bindings and call a running SillyTavern server, which executes the real
 Semantica worker. They verify the injected fragment, not a live model response.
 The tests write temporary fictional scopes to the profile; use disposable data.
+
+### Full outgoing prompt comparison
+
+Run the browser regression from the repo root (with `npm ci` and
+`SEMANTICA_STORY_PYTHON` as above):
+
+```sh
+python -m pip install playwright
+python -m playwright install chromium --only-shell
+python tests/semantica-story-memory/browser_comparison.py
+```
+
+If a compatible Chromium is already installed, set `ST_TEST_CHROMIUM` to its
+executable path instead. The script starts a temporary SillyTavern instance,
+loads three synthetic character cards and fresh group-chat fixtures, and
+captures the **actual model-adapter request** at a loopback-only mock provider.
+It exercises unfiltered World Info, native per-character World Info filtering,
+graph recall before and after disclosure, and a sibling chat. The mock always
+returns neutral text to avoid introducing the secret into shared history. No
+external provider is called; this measures whether the fact reaches the model
+input, not how a real model would answer.
+
+When generating an alternative swipe, the old reply is excluded from source
+anchors before the new reply is accepted, matching the prompt builder.
+Changing an anchored message while recall is in flight invalidates the old
+fragment. The message digest encoding is unchanged from v0.1.
+
+Observed against SillyTavern 1.19.1, Semantica pinned above, and headless Chromium
+on the local fixture (13 captured requests; six separate HTTP integration tests
+also passed):
+
+| Condition | Detective | Medic | Chief |
+| --- | --- | --- | --- |
+| World Info, no character filter | Included | Included | Included |
+| World Info, static Detective/Medic filter | Included | Included | Omitted |
+| Graph, before disclosure | Included | Included | Omitted |
+| Graph, after publishing disclosure to Chief | Not rerun | Not rerun | Included |
+| Graph, sibling chat without a confirmed event | Omitted | Omitted | Omitted |
+
+Static World Info filtering is sufficient for a fixed audience. The graph is
+useful when the audience changes as a consequence of explicitly recorded story
+events, without editing a separate lorebook filter. This comparison does not
+measure latency, writing quality or real-model leakage.

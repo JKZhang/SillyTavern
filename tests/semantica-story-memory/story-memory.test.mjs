@@ -44,7 +44,7 @@ async function harness(chatId) {
     });
     await mod.evaluate();
     mod.namespace.init();
-    const reset = async () => host.semanticaStoryMemoryIntercept(context.chat, 4096, () => {}, 'normal');
+    const reset = async (type = 'normal') => host.semanticaStoryMemoryIntercept(context.chat, 4096, () => {}, type);
     const req = async (op, body) => {
         const res = await fetch(origin + endpoint + op, {
             method: 'POST', headers, body: JSON.stringify(body),
@@ -131,4 +131,46 @@ test('SillyTavern still requires a CSRF token', async () => {
         body: JSON.stringify({ scope: h.scope(), viewer: 'chief.png' }),
     });
     assert.equal(res.status, 403);
+});
+
+test('regression: a replacement swipe must not inherit facts anchored to the old answer', async () => {
+    const h = await harness('pending-swipe-' + crypto.randomUUID());
+    h.context.chat = [
+        { name: 'You', mes: 'A neutral question', is_user: true },
+        { name: 'Medic', mes: 'The old selected answer', swipe_id: 0 },
+        { name: 'System', mes: 'Unrelated bookkeeping', is_system: true },
+    ];
+    await h.reset();
+    const { anchors } = h.calls.at(-1);
+    // Compatibility guard: this is the v0.1 digest scheme, not a migration.
+    const first = JSON.stringify(['', 0, true, undefined, 'You', undefined, 'A neutral question']);
+    const raw = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(first));
+    assert.equal(anchors[0], Buffer.from(raw).toString('hex'));
+    const old = { id: 'old', kind: 'establish', fact: 'key', text: secret,
+        knowers: ['detective.png'], anchor: anchors[1] };
+    assert.equal((await h.req('append', { scope: h.scope(), events: [old], anchors }))[0], 200);
+    await h.reset();
+    assert.match(h.context.prompt, /brass key/);
+    await h.reset('swipe');
+    assert.equal(h.context.prompt, '', 'While generating the alternative, the old fact must already be absent');
+    assert.deepEqual(h.calls.at(-1).anchors, anchors.slice(0, 1));
+});
+
+test('regression: changing the accepted text while recall is in flight invalidates the fragment', async () => {
+    const h = await harness('in-flight-' + crypto.randomUUID());
+    h.context.chat = [{ name: 'Medic', mes: 'Accepted reply' }];
+    await h.reset();
+    const { anchors } = h.calls.at(-1);
+    const event = { id: 't8', kind: 'establish', fact: 'key', text: secret,
+        knowers: ['detective.png'], anchor: anchors[0] };
+    assert.equal((await h.req('append', { scope: h.scope(), events: [event], anchors }))[0], 200);
+    await h.reset();
+    const oldFilter = h.context.filter;
+    h.context.getTokenCountAsync = async () => {
+        h.context.chat[0].mes = 'A changed line';
+        return 50;
+    };
+    await h.reset();
+    assert.equal(oldFilter(), false);
+    assert.equal(h.context.prompt, '');
 });

@@ -21,17 +21,28 @@ function setPrompt(context, value = '', filter = null) {
     context.setExtensionPrompt(KEY, value, extension_prompt_types.IN_CHAT, 1, false, extension_prompt_roles.USER, filter);
 }
 
-async function selectedAnchors(chat) {
-    // Hash the selected text, author and prefix. Changes/reordering invalidate that turn and its descendants.
-    const end = chat.length;
-    if (end > MAX_HISTORY) return [];
+function rawMessageParts(msg) {
+    return [msg?.is_user, msg?.original_avatar, msg?.name, msg?.swipe_id, msg?.mes];
+}
+
+function selectedTranscript(chat, type) {
+    const originalLength = chat.length;
+    let end = originalLength;
+    if (type === 'swipe') {
+        // SillyTavern removes the old reply from coreChat but not the raw chat array.
+        // Omit that reply and any trailing system bookkeeping from graph recall too.
+        end = Math.max(0, chat.findLastIndex(msg => !msg?.is_system));
+    }
+    const parts = end > MAX_HISTORY ? [] : chat.slice(0, end).map(rawMessageParts);
+    return { originalLength, parts };
+}
+
+async function selectedAnchors(parts) {
     const data = new TextEncoder();
     let prefix = '';
     const anchors = [];
-    for (let i = 0; i < end; i++) {
-        const msg = chat[i];
-        const bytes = data.encode(JSON.stringify([prefix, i, msg?.is_user, msg?.original_avatar, msg?.name, msg?.swipe_id, msg?.mes]));
-        const raw = await crypto.subtle.digest('SHA-256', bytes);
+    for (let i = 0; i < parts.length; i++) {
+        const raw = await crypto.subtle.digest('SHA-256', data.encode(JSON.stringify([prefix, i, ...parts[i]])));
         prefix = [...new Uint8Array(raw)].map(byte => byte.toString(16).padStart(2, '0')).join('');
         anchors.push(prefix);
     }
@@ -52,9 +63,12 @@ async function request(context, operation, body) {
     return result;
 }
 
-function sameTurn(expected) {
+function sameTurn(expected, transcript, type) {
     const context = getContext();
-    return active && context.chatMetadata?.[KEY] === true && JSON.stringify(identity(context)) === expected;
+    if (!active || context.chatMetadata?.[KEY] !== true || JSON.stringify(identity(context)) !== expected) return false;
+    const current = selectedTranscript(context.chat, type);
+    return current.originalLength === transcript.originalLength && current.parts.length === transcript.parts.length
+        && current.parts.every((fields, i) => fields.every((field, j) => field === transcript.parts[i][j]));
 }
 
 function factLine(value) {
@@ -68,10 +82,11 @@ async function intercept(_chat, contextSize, _abort, type) {
     const who = identity(context);
     if (!who?.viewer) return;
     const expected = JSON.stringify(who);
+    const transcript = selectedTranscript(context.chat, type);
     try {
-        const anchors = await selectedAnchors(context.chat);
+        const anchors = await selectedAnchors(transcript.parts);
         const { facts } = await request(context, 'recall', { ...who, anchors });
-        if (!sameTurn(expected)) return;
+        if (!sameTurn(expected, transcript, type)) return;
         const budget = Math.min(384, Math.floor(Number(contextSize) * 0.08));
         if (!(budget > 0)) return;
         let prompt = '';
@@ -79,7 +94,7 @@ async function intercept(_chat, contextSize, _abort, type) {
             const candidate = (prompt || HEADER) + factLine(fact.text);
             if (await context.getTokenCountAsync(candidate) <= budget) prompt = candidate;
         }
-        if (prompt && sameTurn(expected)) setPrompt(context, prompt.trim(), () => sameTurn(expected));
+        if (prompt && sameTurn(expected, transcript, type)) setPrompt(context, prompt.trim(), () => sameTurn(expected, transcript, type));
     } catch {
         // Fail empty. This optional addon does not prevent normal chat when the graph is unavailable.
     }
@@ -157,7 +172,7 @@ export function init() {
             if (!Array.isArray(data) || data.some(x => !x || typeof x !== 'object' || Array.isArray(x))) {
                 throw new Error('Paste a JSON array of event objects.');
             }
-            const anchors = await selectedAnchors(context.chat);
+            const anchors = await selectedAnchors(selectedTranscript(context.chat).parts);
             if (anchor.checked && !anchors.length) throw new Error('No usable source message (empty chat or more than 2,048 messages). Uncheck only for explicitly branch-level facts.');
             if (JSON.stringify(identity(getContext())?.scope) !== key) return;
             const events = data.map(event => ({ ...event, anchor: anchor.checked ? anchors.at(-1) : null }));
