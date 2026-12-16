@@ -1,5 +1,6 @@
 import { extension_prompt_types, extension_prompt_roles } from '../../../script.js';
 import { getContext } from '../../st-context.js';
+import { mountStoryComposer } from './composer.js';
 
 const KEY = 'semantica-story-memory';
 const SNAPSHOT = KEY + '-snapshot';
@@ -141,24 +142,31 @@ export function init() {
     const status = elem('p', '', panel);
     status.setAttribute('role', 'status');
     const characters = elem('p', '', panel);
-    const input = elem('textarea', '', panel);
+    const composer = mountStoryComposer(panel, { getContext, identity, selectedTranscript, selectedAnchors,
+        sameTranscript, request, enabled: () => getContext().chatMetadata?.[KEY] === true,
+        onPublished: () => { clearPreview(); setPrompt(getContext()); } });
+    const advanced = elem('details', '', panel);
+    elem('summary', 'Advanced: publish event JSON', advanced);
+    const input = elem('textarea', '', advanced);
     input.rows = 8;
     input.className = 'text_pole';
     input.setAttribute('aria-label', 'Confirmed events JSON');
     input.placeholder = '[{"id":"turn-1","kind":"establish","fact":"clue","text":"The clue is in the observatory.","knowers":["detective.png"]}]';
-    const anchorLabel = elem('label', '', panel);
+    const anchorLabel = elem('label', '', advanced);
     const anchor = elem('input', '', anchorLabel);
     anchor.type = 'checkbox';
     anchor.checked = true;
     elem('span', ' Link these events to the last selected message', anchorLabel);
-    const submit = elem('button', 'Publish confirmed events', panel);
+    const submit = elem('button', 'Publish confirmed events', advanced);
     submit.type = 'button';
     submit.className = 'menu_button';
     const previewLabel = elem('label', ' Character to preview ', panel);
     const viewerSelect = elem('select', '', previewLabel);
+    viewerSelect.setAttribute('aria-label', 'Character to preview');
     const previewButton = elem('button', 'Preview known facts', panel);
     previewButton.type = 'button';
     previewButton.className = 'menu_button';
+    elem('p', 'Graph memory only. Shared chat history, World Info, and other prompt sources are separate.', panel);
     const previewResult = elem('div', '', panel);
     previewResult.setAttribute('aria-live', 'polite');
     let previewVersion = 0;
@@ -178,8 +186,9 @@ export function init() {
             clearPreview();
         }
         enabled.disabled = !who;
-        submit.disabled = !who;
         enabled.checked = !!who && context.chatMetadata?.[KEY] === true;
+        submit.disabled = !enabled.checked;
+        composer.refresh();
         const group = context.groups.find(x => String(x.id) === String(context.groupId));
         const avatars = who ? (group?.members ?? [who.viewer]).filter(Boolean) : [];
         characters.textContent = who ? 'Avatar IDs: ' + avatars.join(', ') : 'Select a chat first.';
@@ -195,7 +204,8 @@ export function init() {
     const ctx = getContext();
     ctx.eventSource.on(ctx.eventTypes.CHAT_CHANGED, refresh);
     const messageEvents = ['MESSAGE_EDITED', 'MESSAGE_DELETED', 'MESSAGE_SWIPED', 'MESSAGE_SENT', 'MESSAGE_RECEIVED'];
-    for (const type of messageEvents) ctx.eventSource.on(ctx.eventTypes[type], clearPreview);
+    const onMessageChanged = () => { clearPreview(); composer.messagesChanged(); };
+    for (const type of messageEvents) ctx.eventSource.on(ctx.eventTypes[type], onMessageChanged);
     panel.addEventListener('toggle', refresh);
     viewerSelect.addEventListener('change', clearPreview);
     previewButton.addEventListener('click', async () => {
@@ -221,9 +231,10 @@ export function init() {
             if (!facts.length) return;
             const list = elem('ul', '', previewResult);
             for (const fact of facts) {
-                const row = elem('li', fact.text, list);
+                const row = elem('li', fact.text + (fact.private ? ' [private scene]' : ''), list);
                 elem('div', 'Established: ' + fact.source + ' [' + fact.established_by
                     + '] · Learned: ' + fact.known_via + ' [' + fact.learned_by + ']', row);
+                if (fact.quote) elem('blockquote', fact.quote, row);
             }
         } catch (error) {
             if (stillCurrent()) previewResult.textContent = error.message;
@@ -243,7 +254,7 @@ export function init() {
     submit.addEventListener('click', async () => {
         const context = getContext();
         const who = identity(context);
-        if (!who) return;
+        if (!who || context.chatMetadata?.[KEY] !== true) return;
         const key = JSON.stringify(who.scope);
         const original = input.value;
         submit.disabled = true;
@@ -270,7 +281,8 @@ export function init() {
     });
     panel.cleanup = () => {
         ctx.eventSource.removeListener(ctx.eventTypes.CHAT_CHANGED, refresh);
-        for (const type of messageEvents) ctx.eventSource.removeListener(ctx.eventTypes[type], clearPreview);
+        for (const type of messageEvents) ctx.eventSource.removeListener(ctx.eventTypes[type], onMessageChanged);
+        composer.dispose();
     };
     refresh();
 }

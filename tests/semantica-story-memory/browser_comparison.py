@@ -21,7 +21,12 @@ FACT = "The brass key is behind the observatory clock. Test clue: observatory-7b
 QUESTION = "Where is the brass key?"
 CAST = ("Detective", "Medic", "Chief")
 GROUP = "4700102"
-BRANCHES = ("WorldInfo", "WorldInfoFiltered", "Graph", "Alternate")
+BRANCHES = ("WorldInfo", "WorldInfoFiltered", "Graph", "Alternate", "Review")
+EXCERPT = "旁白：旧桥在午夜关闭。船长谎称钥匙在河里。医生猜仓库有出口。"
+SUGGESTED = "旧桥在午夜关闭"
+CLAIM = "钥匙在河里"
+SPECULATION = "仓库有出口"
+PRIVATE = "私下口令是青色灯塔-4X"
 
 
 def dump(value, path):
@@ -53,11 +58,14 @@ def seed(root, stub):
               allow_self_responses=False, activation_strategy=0, generation_mode=0),
          user / "groups" / f"{GROUP}.json")
     for branch in BRANCHES:
-        meta = {"tainted": True, "semantica-story-memory": branch in ("Graph", "Alternate")}
+        meta = {"tainted": True, "semantica-story-memory": branch in ("Graph", "Alternate", "Review")}
         if branch.startswith("WorldInfo"):
             meta["world_info"] = branch
         rows = [dict(chat_metadata=meta, user_name="unused", character_name="unused"),
                 dict(name="Interviewer", is_user=True, is_system=False, send_date="2026-12-16", mes=QUESTION)]
+        if branch == "Review":
+            rows.extend([dict(name="Narrator", is_user=True, is_system=False, mes="previous-context-marker"),
+                         dict(name="Narrator", is_user=True, is_system=False, mes=EXCERPT)])
         (user / "group chats" / (branch + ".jsonl")).write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
     lore = dict(uid=0, key=["brass key"], keysecondary=[], content=FACT, comment="Shared clue",
                 constant=False, selective=False, order=100, position=0,
@@ -83,6 +91,7 @@ def run():
         port.bind(("127.0.0.1", 0))
         local = f"http://127.0.0.1:{port.getsockname()[1]}"
     captures = []
+    extractions = []
     class CaptureModel(BaseHTTPRequestHandler):
         def log_message(self, *_args):
             pass
@@ -101,10 +110,18 @@ def run():
         def do_POST(self):
             assert self.path == "/v1/chat/completions", self.path
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            captures.append(body)
-            # The capture model must never repeat the clue into shared history.
+            content = "Noted."  # Never repeat a clue into the shared chat.
+            if any("Review only the selected excerpt" in str(entry.get("content")) for entry in body["messages"]):
+                extractions.append(body["messages"])
+                content = json.dumps([
+                    {"classification": "confirmed", "text": SUGGESTED, "quote": SUGGESTED},
+                    {"classification": "claim", "text": CLAIM, "quote": CLAIM},
+                    {"classification": "speculation", "text": SPECULATION, "quote": SPECULATION},
+                ], ensure_ascii=False)
+            else:
+                captures.append(body)
             self.reply({"id": "fixture", "model": "capture", "object": "chat.completion",
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "Noted."},
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
                                      "finish_reason": "stop"}]})
 
     with ThreadingHTTPServer(("127.0.0.1", 0), CaptureModel) as model, tempfile.TemporaryDirectory() as folder:
@@ -162,7 +179,7 @@ def run():
                     panel = page.locator("details").filter(has=page.get_by_text("Semantica Story Memory", exact=True))
                     panel.evaluate("(details) => details.open = true")
                     panel.evaluate("""(details, events) => {
-                        details.querySelector('textarea').value = JSON.stringify(events);
+                        details.querySelector('textarea[aria-label="Confirmed events JSON"]').value = JSON.stringify(events);
                         [...details.querySelectorAll('button')].find(x => x.textContent === 'Publish confirmed events').click();
                     }""", events)
                     page.get_by_text(f"Published {len(events)} new event(s).", exact=True).wait_for(state="attached")
@@ -171,13 +188,13 @@ def run():
                     page.evaluate("""avatar => {
                         const details = [...document.querySelectorAll('details')].find(
                             node => node.querySelector(':scope > summary')?.textContent === 'Semantica Story Memory');
-                        const select = details.querySelector('select');
+                        const select = details.querySelector('select[aria-label="Character to preview"]');
                         select.value = avatar;
                         select.dispatchEvent(new Event('change'));
                         [...details.querySelectorAll('button')].find(x => x.textContent === 'Preview known facts').click();
                     }""", avatar)
 
-                def generate(label, role, expected):
+                def generate(label, role, expected, marker="observatory-7b"):
                     before = len(captures)
                     page.evaluate("""async role => {
                         const st = await import('/script.js');
@@ -188,7 +205,7 @@ def run():
                     }""", role)
                     assert len(captures) == before + 1, (label, role, len(captures), before)
                     payload = json.dumps(captures[-1]["messages"], ensure_ascii=False)
-                    actual = "observatory-7b" in payload
+                    actual = marker in payload
                     assert QUESTION in payload, (label, role, "missing test question")
                     assert f"Fixture role: {role}." in payload, (label, role, "wrong active character")
                     print(f"{label} / {role}: clue={'present' if actual else 'absent'} ({len(payload)} message JSON chars)")
@@ -244,6 +261,119 @@ def run():
                 page.wait_for_function("name => SillyTavern.getContext().getCurrentChatId() === name", arg=fallback)
                 assert page.evaluate("SillyTavern.getContext().chatMetadata['semantica-story-memory']") is False
                 generate("native fork with snapshot service unavailable", "Detective", False)
+                open_branch("Review")
+                panel = page.locator("details").filter(has=page.get_by_text("Semantica Story Memory", exact=True))
+                panel.evaluate("(node) => node.open = true")
+                editor = panel.locator("section[aria-label='Story event review']")
+                editor.wait_for(state="attached")
+
+                def click_editor(label):
+                    editor.evaluate("""(node, label) => {
+                        const button = [...node.querySelectorAll('button')].find(x => x.textContent === label);
+                        if (!button || button.disabled) throw Error('Missing or disabled action: ' + label);
+                        button.click();
+                    }""", label)
+
+                def set_editor(select, value, event="input"):
+                    editor.evaluate("""(node, [selector, value, event]) => {
+                        const control = node.querySelector(selector);
+                        if (!control || control.disabled) throw Error('Missing or disabled field: ' + selector);
+                        if (control.type === 'checkbox') control.checked = value;
+                        else control.value = value;
+                        control.dispatchEvent(new Event(event, {bubbles:true}));
+                    }""", [select, value, event])
+
+                def notice(value):
+                    editor.get_by_text(value, exact=True).wait_for(state="attached")
+
+                def catalog():
+                    return page.evaluate("""async id => {
+                        const ctx = SillyTavern.getContext();
+                        const encoder = new TextEncoder();
+                        let prefix = '';
+                        const anchors = [];
+                        for (const [i,m] of ctx.chat.entries()) {
+                            const bytes = await crypto.subtle.digest('SHA-256', encoder.encode(JSON.stringify(
+                                [prefix,i,m.is_user,m.original_avatar,m.name,m.swipe_id,m.mes])));
+                            prefix = [...new Uint8Array(bytes)].map(b => b.toString(16).padStart(2,'0')).join('');
+                            anchors.push(prefix);
+                        }
+                        const scope = ['group',id,ctx.getCurrentChatId()];
+                        const snapshot = ctx.chatMetadata['semantica-story-memory-snapshot'];
+                        if (snapshot) scope.push(snapshot);
+                        const r = await fetch('/api/plugins/semantica-story-memory/catalog', {method:'POST',
+                            headers:ctx.getRequestHeaders(), body:JSON.stringify({scope,anchors})});
+                        if (!r.ok) throw Error(await r.text());
+                        return (await r.json()).facts;
+                    }""", GROUP)
+
+                set_editor("input[type=number]", "3")
+                click_editor("Suggest candidates from source message")
+                notice("Suggestions only. Claims and speculation cannot be published as facts from this list.")
+                assert len(extractions) == 1
+                assert [m["content"] for m in extractions[0] if m["role"] == "user"] == [EXCERPT]
+                assert "previous-context-marker" not in json.dumps(extractions[0])
+                assert editor.get_by_text("Character claim", exact=True).count() == 1
+                assert editor.get_by_text("Speculation", exact=True).count() == 1
+                assert editor.get_by_text("Review this candidate", exact=True).count() == 1
+                assert catalog() == [], "Extraction must not write candidates"
+                click_editor("Review this candidate")
+                set_editor("input[value='Detective.png']", True)
+                click_editor("Preview audience changes")
+                notice("Nothing saved. Check the audience and publish when ready.")
+                assert catalog() == [], "Audience preview must not write"
+                click_editor("Publish reviewed event")
+                notice("Story event published.")
+                assert [fact["text"] for fact in catalog()] == [SUGGESTED]
+                assert editor.locator("button").filter(has_text="Publish reviewed event").evaluate("(b) => b.disabled")
+
+                set_editor("select[aria-label='Event type']", "revise", "change")
+                editor.locator("option").filter(has_text=SUGGESTED).wait_for(state="attached")
+                set_editor("textarea", "旧桥在午夜关闭，但清晨重新开放")
+                click_editor("Preview audience changes")
+                notice("Nothing saved. Check the audience and publish when ready.")
+                click_editor("Publish reviewed event")
+                notice("Story event published.")
+                assert catalog()[0]["text"] == "旧桥在午夜关闭，但清晨重新开放"
+
+                set_editor("select[aria-label='Event type']", "private", "change")
+                set_editor("textarea", PRIVATE)
+                set_editor("input[value='Detective.png']", True)
+                click_editor("Preview audience changes")
+                notice("Nothing saved. Check the audience and publish when ready.")
+                click_editor("Publish reviewed event")
+                notice("Story event published.")
+                assert catalog()[0]["private"] is True
+                generate("private scene / intended speaker", "Detective", True, marker=PRIVATE)
+                generate("private scene / uninformed speaker", "Chief", False, marker=PRIVATE)
+                group_file = data / "default-user" / "group chats" / "Review.jsonl"
+                assert PRIVATE not in group_file.read_text(), "Private scene must not be written to shared history"
+                private_branch = page.evaluate("async () => (await import('/scripts/bookmarks.js')).branchChat(2)")
+                assert private_branch and private_branch.startswith("Review - Branch #")
+                page.wait_for_function("name => SillyTavern.getContext().getCurrentChatId() === name", arg=private_branch)
+                assert PRIVATE in [fact["text"] for fact in catalog()]
+                set_editor("select[aria-label='Event type']", "share", "change")
+                editor.locator("option").filter(has_text=PRIVATE).wait_for(state="attached")
+                set_editor("select[aria-label='Active fact']", next(fact["id"] for fact in catalog() if fact["private"]), "change")
+                set_editor("input[value='Chief.png']", True)
+                click_editor("Preview audience changes")
+                notice("Nothing saved. Check the audience and publish when ready.")
+                click_editor("Publish reviewed event")
+                notice("Story event published.")
+                generate("private scene / new audience in child", "Chief", True, marker=PRIVATE)
+                open_branch("Review")
+                generate("private scene / unchanged audience in parent", "Chief", False, marker=PRIVATE)
+                set_editor("select[aria-label='Event type']", "retract", "change")
+                editor.locator("option").filter(has_text=PRIVATE).wait_for(state="attached")
+                set_editor("select[aria-label='Active fact']", next(fact["id"] for fact in catalog() if fact["private"]), "change")
+                click_editor("Preview audience changes")
+                notice("Nothing saved. Check the audience and publish when ready.")
+                click_editor("Publish reviewed event")
+                notice("Story event published.")
+                generate("private scene / retracted in parent", "Detective", False, marker=PRIVATE)
+                open_branch(private_branch)
+                generate("private scene / retained in child", "Chief", True, marker=PRIVATE)
+                print("v0.4 browser: exact extraction excerpt, no automatic writes, reviewed edits, private journal, independent fork")
                 chromium.close()
         except Exception:
             print(re.sub(r"\x1b\[[0-9;]*m", "", log.read_text())[-8000:])

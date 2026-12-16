@@ -51,6 +51,13 @@ def normalize(entry):
         event["revision"] = identifier(entry.get("revision"))
     if kind == "establish":
         event["text"] = text(entry.get("text"), 320)
+        if "private" in entry:
+            require(entry["private"] is True, "Invalid private-scene marker.")
+            event["private"] = True
+        if "evidence" in entry:
+            evidence = entry["evidence"]
+            require(isinstance(evidence, dict) and anchor, "Confirmed excerpt requires a source message.")
+            event["evidence"] = text(evidence.get("quote"), 600)
     if kind != "retract":
         knows = entry.get("knowers")
         require(isinstance(knows, list) and 1 <= len(knows) <= 16, "Provide 1–16 character avatar IDs.")
@@ -101,9 +108,35 @@ def recall(events, viewer, anchors, *, evidence=False):
     ids = {node["id"].removeprefix("fact:") for node in visible}
     return [
         {"id": fid, "text": value, "source": origin["source"], "known_via": knowers[viewer]["source"],
-         **({"established_by": origin["id"], "learned_by": knowers[viewer]["id"]} if evidence else {})}
+         **({"established_by": origin["id"], "learned_by": knowers[viewer]["id"],
+             **({"private": True} if origin.get("private") else {}),
+             **({"quote": origin["evidence"]} if "evidence" in origin else {})} if evidence else {})}
         for fid, (value, knowers, origin) in reversed(list(facts.items())) if fid in ids
     ][:8]
+
+
+def encode(event):
+    return json.dumps(event, sort_keys=True, ensure_ascii=False)
+
+
+def describe(fid, fact):
+    if fact is None:
+        return None
+    value, knowers, origin = fact
+    return {"id": fid, "text": value, "revision": origin["id"],
+            "knowers": sorted(knowers), "private": bool(origin.get("private"))}
+
+
+def expected_revision(event, body, facts):
+    # A form editing an old dropdown must not silently replace a newly published version.
+    # Catalog selections/preview concern operator-authored fiction, not an auth boundary.
+    if "expected_revision" not in body:
+        return
+    expected = body["expected_revision"]
+    if expected is not None:
+        identifier(expected)
+    current = facts.get(event["fact"])
+    require(expected == (current[2]["id"] if current else None), "The selected fact revision changed. Reload the fact list.")
 
 
 def dispatch(db_file, operation, body):
@@ -127,13 +160,32 @@ def dispatch(db_file, operation, body):
                     copied INTEGER NOT NULL, skipped INTEGER NOT NULL)""")
         if operation in ("append", "fork"):
             db.execute("BEGIN IMMEDIATE")
-        records = db.execute("""SELECT j.id, j.event, p.prefix FROM journal j
+        records = db.execute("""SELECT j.id, j.event, p.prefix, j.seq FROM journal j
                                 LEFT JOIN publication p ON j.branch = p.branch AND j.id = p.id
                                 WHERE j.branch = ? ORDER BY j.seq""", (branch,)).fetchall()
-        events = [json.loads(event) for _, event, _ in records]
+        events = [json.loads(event) for _, event, _, _ in records]
+        version = records[-1][3] if records else 0
         if operation in ("recall", "preview"):
             viewer = text(body.get("viewer"), 256)
             return {"facts": recall(events, viewer, anchors, evidence=operation == "preview")}
+        if operation == "catalog":
+            page = body.get("page", 0)
+            require(type(page) is int and 0 <= page <= (MAX_EVENTS - 1) // 24, "Invalid catalog page.")
+            facts, _, _ = projection(events, anchors)
+            ordered = list(reversed(list(facts.items())))
+            return {"facts": [describe(fid, value) for fid, value in ordered[page * 24:(page + 1) * 24]],
+                    "more": len(ordered) > (page + 1) * 24}
+        if operation == "impact":
+            event = normalize(body.get("event"))
+            require(all(key != event["id"] for key, *_ in records), "This event ID already exists.")
+            require(len(records) < MAX_EVENTS, "This demo chat has reached its event limit.")
+            before, _, _ = projection(events, anchors)
+            after, used, _ = projection(events + [event], anchors)
+            require(event["id"] in used, "Source message is absent or event has no active fact in this branch.")
+            fid = event["fact"]
+            expected_revision(event, body, before)
+            return {"version": version, "before": describe(fid, before.get(fid)),
+                    "after": describe(fid, after.get(fid))}
         if operation == "fork":
             target_scope = body.get("target")
             target = scope(target_scope)
@@ -145,29 +197,38 @@ def dispatch(db_file, operation, body):
                 return {"copied": prior[2], "skipped_unpositioned": prior[3]}
             require(not db.execute("SELECT 1 FROM journal WHERE branch=? LIMIT 1", (target,)).fetchone(),
                     "This target already contains story memory.")
-            eligible = [event for event, (_, _, prefix) in zip(events, records)
+            eligible = [event for event, (_, _, prefix, _) in zip(events, records)
                         if (prefix or event["anchor"]) in anchors]
             _, used, _ = projection(eligible, anchors)
             copied = 0
-            for key, encoded, prefix in records:
+            for key, encoded, prefix, _ in records:
                 if key not in used:
                     continue
                 db.execute("INSERT INTO journal(branch,id,event) VALUES (?,?,?)", (target, key, encoded))
                 if prefix:
                     db.execute("INSERT INTO publication(branch,id,prefix) VALUES (?,?,?)", (target, key, prefix))
                 copied += 1
-            skipped = sum(not (prefix or event["anchor"]) for event, (_, _, prefix) in zip(events, records))
+            skipped = sum(not (prefix or event["anchor"]) for event, (_, _, prefix, _) in zip(events, records))
             db.execute("INSERT INTO fork_receipt VALUES (?,?,?,?,?)", (target, branch, tip, copied, skipped))
             return {"copied": copied, "skipped_unpositioned": skipped}
         require(operation == "append", "Unknown operation.")
         entries = body.get("events")
         require(isinstance(entries, list) and 1 <= len(entries) <= 16, "Provide 1–16 events.")
-        index = {key: encoded for key, encoded, _ in records}
+        index = {key: encoded for key, encoded, _, _ in records}
+        normalized_entries = [normalize(entry) for entry in entries]
+        if "expected_version" in body:
+            expected = body["expected_version"]
+            require(type(expected) is int and expected >= 0 and len(entries) == 1, "Invalid review version.")
+            event = normalized_entries[0]
+            if index.get(event["id"]) == encode(event):
+                return {"added": 0}  # The original write succeeded even if the client missed the response.
+            require(expected == version, "Story memory changed. Preview again before publishing.")
+            before, _, _ = projection(events, anchors)
+            expected_revision(event, body, before)
         added = 0
-        for entry in entries:
-            normalized = normalize(entry)
+        for normalized in normalized_entries:
             key = normalized["id"]
-            encoded = json.dumps(normalized, sort_keys=True, ensure_ascii=False)
+            encoded = encode(normalized)
             if key in index:
                 require(index[key] == encoded, f"Event ID already exists with different content: {key}.")
                 continue

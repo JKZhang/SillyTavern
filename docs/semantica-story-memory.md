@@ -1,4 +1,4 @@
-# Semantica Story Memory (v0.1.2)
+# Semantica Story Memory (v0.4)
 
 SillyTavern owns the conversation and generation; Semantica supplies confirmed
 fictional facts for the active character. This is an opt-in, local prototype.
@@ -6,7 +6,26 @@ It requires no external model or embedding service to build or query memory.
 
 ## Start locally
 
-From the repository root, with Node 20+ and Python 3.11.5–3.13:
+From the feature branch, with Node 20+, Git, and Python 3.11.5–3.13:
+
+```sh
+python tools/setup-story-memory.py --install
+python tools/setup-story-memory.py --start
+```
+
+This wizard installs the pinned dependencies and launches a new **local-only**
+profile under `.story-memory-local`. It does not change an existing SillyTavern
+config or profile. Use `--check` to verify the isolated installation without
+starting it. After launch, open the local address printed by SillyTavern, open
+any character or group chat, then under Extensions → **Semantica Story
+Memory**, opt that chat in. No model connection is required for manual editing,
+preview, branching, or backup.
+
+### Existing installation (manual)
+
+If you want to keep using your existing local SillyTavern profile, work from the
+feature-branch checkout and configure the plugin manually instead:
+
 
 ```sh
 npm ci
@@ -24,8 +43,56 @@ Do not expose this prototype on a shared network. Restart with `node server.js`.
 ## Three-character example
 
 Open a group chat with a detective, a medic and a chief. Under Extensions →
-**Semantica Story Memory**, enable the current chat and read the displayed
-avatar IDs (not the display names). Substitute these IDs in the example:
+**Semantica Story Memory**, enable the chat. This example also works entirely
+without JSON:
+
+1. At the early message, select **Establish a new fact** and enter “The brass
+   key is behind the observatory clock.” Select the detective and medic.
+   **Preview audience changes** shows before and after; only **Publish reviewed
+   event** commits. The retry uses the same event ID, and if another edit landed
+   after preview, the journal makes you preview again.
+2. At a later message, choose **Disclose a fact to characters**, select the
+   key-location fact, and check the chief. Preview and publish. The chief now
+   sees the clue in **Preview known facts**. **Revise a fact** replaces the
+   active revision and its initial audience; **Retract a fact for everyone**
+   deactivates that revision in this timeline.
+3. From the earlier message, use SillyTavern's **Create Branch**. The chief still
+   doesn't know there, while the detective and medic do. Branch and parent edits
+   remain independent. Select a different accepted swipe on the anchored message
+   to see that its anchored facts no longer apply.
+
+### Suggest candidates for human review
+
+Set a source message number (1-based) or leave it blank for the latest
+non-system message. In **Establish a new fact**, click **Suggest candidates from
+source message**. This sends the selected message (1–2,000 characters) with a
+fixed instruction to the configured SillyTavern **Chat Completion** provider,
+without the chat transcript, character prompts, or lore. The response lists
+candidate facts, character claims, and speculation with exact quotes. Only a
+candidate classified as confirmed can fill a draft; the model can still
+misclassify, and an operator must decide if the fact is true, select the
+audience, and explicitly publish. Claims and speculation in the list are not
+publishable as facts. Changing the selected message invalidates pending
+candidates and approval. Text Completion providers are not supported for this
+optional feature; manual entry still works.
+
+### Private scenes and separate prompt sources
+
+Use **Record a private scene** on a neutral chat turn to store a fictional
+secret only in the local journal. Choose the characters present, review the
+audience, then publish. The sentence is not added to the shared chat file. The
+model request for a character can still contain that character's private facts,
+and the model may repeat them in a shared reply. A configured hosted provider
+or local request logs can also see the fragments they receive; do not use this
+feature for confidential real-world information. The journal does not scrub a secret
+already in shared history, World Info, cards, or other extensions. The preview
+covers the **graph projection only**, not everything shown to the model.
+This is not per-user confidentiality or access control for multiple real users.
+
+### Advanced JSON input
+
+The former API-oriented interface is still under **Advanced: publish event
+JSON**. Substitute your extension's shown avatar IDs:
 
 ```json
 [
@@ -108,6 +175,8 @@ World Info has no controls.
 
 | Step | Input → output | Direction |
 | --- | --- | --- |
+| Review | Draft event and selected transcript digests → before/after audience and revision token | Browser pulls a no-write preview; operator separately confirms |
+| Suggest | One explicitly selected source message → quoted candidate drafts | Browser calls configured Chat Completion through ST, no writes |
 | Publish | Confirmed events, current chat scope, SHA-256 prefixes of accepted messages → append count | Browser pushes to an authenticated same-origin ST plugin |
 | Fork | Source / child scope and selected prefix digests → independent bounded journal | Browser pushes a snapshot request during native branch creation |
 | Preview | Chat, selected character, and message digests → recall candidates with event IDs and sources | Browser pulls on demand, no model call |
@@ -127,22 +196,41 @@ This is prompt scoping for **fictional characters**, not an access control
 system for real users or a guarantee about model text. Anyone who can edit
 the same ST account can inspect its fictional facts. The addon cannot remove
 secrets present in existing history, lorebooks, or other extensions. No
-automatic extraction, model decisions or graph database deployment. Back up or remove the separate
+automatic publishing, model policy decisions or graph database deployment. Back up or remove the separate
 `semantica-story-memory.sqlite3` file in the ST user data directory when needed.
 Deleting/readjusting a chat is not physical deletion of its journal.
 
+## Backup and recovery
+
+Use the [offline backup, restore and cleanup guide](semantica-story-memory-backup.md)
+to keep one profile's chat files and SQLite journal together. A normal ST chat
+export does not include the separate memory. Existing v0.1–v0.1.2 journals
+remain readable by v0.4 and do not require a destructive migration.
+
 ## Automated verification
 
-From a disposable ST profile with the server plugin enabled:
+With Node dependencies installed and the pinned Semantica interpreter ready:
+
+```sh
+export SEMANTICA_STORY_PYTHON=/absolute/path/to/python
+python -m pip install playwright
+python -m playwright install chromium --only-shell
+bash tests/semantica-story-memory/run_regression.sh
+```
+
+The script creates disposable server profiles and runs lint, candidate contracts,
+backup/restore tests, authenticated HTTP integration and the browser regression.
+It never points at a real profile. Optionally set `ST_TEST_CHROMIUM` for a
+compatible installed Chromium and `ST_BROWSER_PYTHON` for the test interpreter.
+To run just the HTTP test against a **disposable** server that you started:
 
 ```sh
 ST_TEST_ORIGIN=http://127.0.0.1:8000 node --experimental-vm-modules --test tests/semantica-story-memory/story-memory.test.mjs
 ```
 
-The tests load the actual addon code in a test harness with minimal host
-bindings and call a running SillyTavern server, which executes the real
-Semantica worker. They verify the injected fragment, not a live model response.
-The tests write temporary fictional scopes to the profile; use disposable data.
+For actual model behavior versus World Info, see the separate
+[local Chinese benchmark](semantica-story-memory-benchmark.md). It incurs CPU
+time and is intentionally not part of the deterministic regression.
 
 ### Full outgoing prompt comparison
 
@@ -163,7 +251,9 @@ It exercises unfiltered World Info, native per-character World Info filtering,
 graph recall before and after disclosure, a fresh sibling chat, and a native fork with separate writes and recall preview. The mock always
 returns neutral text to avoid introducing the secret into shared history. No
 external provider is called; this measures whether the fact reaches the model
-input, not how a real model would answer.
+input, not how a real model would answer. The browser suite also checks the
+review screen, selective input to the extraction adapter, edited facts, and
+private scenes across distinct timelines.
 
 When generating an alternative swipe, the old reply is excluded from source
 anchors before the new reply is accepted, matching the prompt builder.

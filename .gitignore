@@ -59,3 +59,7 @@ public/scripts/extensions/third-party
 yarn.lock
 *.code-workspace
 test-results/
+
+# Isolated Semantica Story Memory setup
+/.story-memory-local/
+/tests/semantica-story-memory/__pycache__/

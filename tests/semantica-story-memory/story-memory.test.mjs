@@ -37,7 +37,8 @@ async function harness(chatId) {
     const mod = new SourceTextModule(source, { context: host });
     await mod.link(name => {
         const values = name.endsWith('st-context.js') ? { getContext: () => context } :
-            { extension_prompt_roles: { USER: 1 }, extension_prompt_types: { IN_CHAT: 1 } };
+            name.endsWith('composer.js') ? { mountStoryComposer: () => undefined } :
+                { extension_prompt_roles: { USER: 1 }, extension_prompt_types: { IN_CHAT: 1 } };
         return new SyntheticModule(Object.keys(values), function () {
             for (const [key, val] of Object.entries(values)) this.setExport(key, val);
         }, { context: host });
@@ -229,4 +230,38 @@ test('fork rejects a different group or occupied scope and excludes an alternati
     destination[3] = crypto.randomUUID();
     assert.deepEqual(await h.req('fork', { scope, target: destination, anchors: ['2'.repeat(64)] }),
         [200, { copied: 0, skipped_unpositioned: 0 }]);
+});
+
+test('v0.4 editor previews privately without writing, then confirms one reviewed write with retry protection', async () => {
+    const h = await harness('v4-review-' + crypto.randomUUID());
+    const scope = h.scope();
+    const anchor = 'a'.repeat(64);
+    const base = { scope, anchors: [anchor] };
+    const fact = {
+        id: 'review-id', fact: 'private-key', kind: 'establish', private: true, anchor,
+        text: '保管箱的口令是蓝尾雀。', knowers: ['detective.png'], source: '私下告知',
+        evidence: { quote: '她悄声说，口令是蓝尾雀。' },
+    };
+    const expected_revision = null;
+    const [status, impact] = await h.req('impact', { ...base, event: fact, expected_revision });
+    assert.equal(status, 200);
+    assert.deepEqual(impact, { version: 0, before: null, after: { id: 'private-key', revision: 'review-id',
+        text: fact.text, private: true, knowers: ['detective.png'] } });
+    assert.deepEqual(await h.req('catalog', { ...base, page: 0 }), [200, { facts: [], more: false }]);
+    const reviewed = { ...base, events: [fact], expected_revision, expected_version: impact.version };
+    assert.deepEqual(await h.req('append', reviewed), [200, { added: 1 }]);
+    assert.deepEqual(await h.req('append', reviewed), [200, { added: 0 }]);
+    assert.deepEqual(await h.req('recall', { ...base, viewer: 'chief.png' }), [200, { facts: [] }]);
+    const [, result] = await h.req('preview', { ...base, viewer: 'detective.png' });
+    assert.equal(result.facts[0].quote, fact.evidence.quote);
+    assert.equal(result.facts[0].private, true);
+    const [, normal] = await h.req('recall', { ...base, viewer: 'detective.png' });
+    assert.equal('quote' in normal.facts[0], false, 'Provenance excerpt is not part of the generation fragment');
+    assert.equal((await h.req('append', { ...reviewed, events: [{ ...fact, id: 'different' }] }))[0], 400);
+    const replacement = { ...fact, id: 'rev-2', text: '蓝尾雀已经换成白海鸥。', knowers: ['medic.png'] };
+    const [, edit] = await h.req('impact', { ...base, event: replacement, expected_revision: fact.id });
+    assert.deepEqual(edit.before.knowers, ['detective.png']);
+    assert.deepEqual(edit.after.knowers, ['medic.png']);
+    assert.equal((await h.req('append', { ...base, events: [replacement], expected_revision: fact.id, expected_version: edit.version }))[0], 200);
+    assert.equal((await h.req('impact', { ...base, event: { ...fact, id: 'stale-draft' }, expected_revision: fact.id }))[0], 400);
 });

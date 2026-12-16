@@ -42,7 +42,7 @@ export async function init(router) {
     const python = process.env.SEMANTICA_STORY_PYTHON;
     if (!python || !path.isAbsolute(python)) return;
     let inFlight = 0;
-    for (const op of ['append', 'recall', 'fork', 'preview']) {
+    for (const op of ['append', 'recall', 'fork', 'preview', 'catalog', 'impact']) {
         router.post('/' + op, async (req, res) => {
             res.set('Cache-Control', 'no-store');
             const root = req.user?.directories?.root;
