@@ -32,7 +32,7 @@ feature-branch checkout and configure the plugin manually instead:
 ```sh
 npm ci
 python3 -m venv .story-venv
-.story-venv/bin/python -m pip install 'semantica @ git+https://github.com/JKZhang/semantica.git@0d58c805f11a679108edbe52ce32da87aff66baa'
+.story-venv/bin/python -m pip install --force-reinstall 'semantica @ git+https://github.com/JKZhang/semantica.git@f847ce8e81813e96b15ed56e1f14fab6b52a859d'
 export SEMANTICA_STORY_PYTHON="$PWD/.story-venv/bin/python"
 ```
 

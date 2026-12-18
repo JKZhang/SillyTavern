@@ -61,7 +61,7 @@ def advisory(body, config_path):
         if "existing" in data:
             questions["conflict"] = DecisionQuestion("choice", prefix + "仅比较候选与人工选中的既有设定。", CONFLICT)
         result = model.judge(data, questions)
-        response = {"status": "abstain", "provider": result.provider}
+        response = {"status": "abstain", "provider": result.provider, "model": result.model}
         for key, answer in result.answers.items():
             choice = answer.choice
             decisive = (choice != "uncertain" and answer.confidence >= MIN_CONFIDENCE

@@ -44,7 +44,7 @@ jobs:
           python-version: '3.12'
       - run: npm ci
       - run: |
-          python -m pip install 'semantica @ git+https://github.com/JKZhang/semantica.git@0d58c805f11a679108edbe52ce32da87aff66baa' 'playwright==1.62.0'
+          python -m pip install 'semantica @ git+https://github.com/JKZhang/semantica.git@f847ce8e81813e96b15ed56e1f14fab6b52a859d' 'playwright==1.62.0'
           python -m playwright install --with-deps chromium --only-shell
       - run: |
           export SEMANTICA_STORY_PYTHON="$(command -v python)"

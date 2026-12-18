@@ -1,4 +1,4 @@
-# Optional decision-model advice (v0.7)
+# Optional decision-model advice (v1.0.1)
 
 Story Memory can request a second opinion on an uncertain candidate without
 passing the job to the role-playing model. It is **off by default** and only
@@ -18,14 +18,17 @@ decision_model:
   timeout_seconds: 5
   jev:
     api_key_env: TYPESAFE_API_KEY
+    model: jev-1.16.0  # optional; omit to keep jev-1.14.0
   aixdecision:
     endpoint: http://127.0.0.1:8090/v1/decisions
 ```
 
 Set `SEMANTICA_STORY_DECISION_CONFIG` to the **absolute** path to that file
 in the SillyTavern server environment and restart. Unset it and restart to
-disable the endpoint. Jev 1.14.0 uses the native TypeSafe System One endpoint;
-it needs `TYPESAFE_API_KEY` in the server environment, never in YAML or the
+disable the endpoint. Jev 1.14.0 and 1.16.0 use the native TypeSafe System One endpoint;
+the Jev profile accepts only those exact model IDs, not aliases. Existing installations
+should rerun `python tools/setup-story-memory.py --install` before opting into 1.16.
+Jev needs `TYPESAFE_API_KEY` in the server environment, never in YAML or the
 browser. aiXdecision-4B (aiXdecision-261115) requires an existing self-hosted
 service; check its `/health` endpoint before configuring Semantica. The
 integration does not start the model or load weights. Keep the YAML under
@@ -59,10 +62,10 @@ graph backend is local and never automatically queries which facts conflict.
 "$SEMANTICA_STORY_PYTHON" tests/semantica-story-memory/test_decision.py -v
 ```
 
-Four tests cover bounded evidence and default-off operation, the native Jev
+The tests cover bounded evidence and default-off operation, the native Jev
 contract through a simulated HTTPS boundary, the native aiXdecision contract
 through a real loopback HTTP service returning synthetic answers, plus
-abstention and failure handling. Both adapters receive the same six Chinese
+abstention and failure handling. The two Jev versions and the aiXdecision adapter receive the same six Chinese
 labeled cases (objective narration, a lie, speculation, ambiguous evidence,
 a contradiction and a compatible statement). The responses are synthetic;
 these tests verify transport and mapping, **not** either model's accuracy,
@@ -72,9 +75,9 @@ is used by the tests.
 
 ### Measure configured real providers (optional)
 
-Once both providers are running and the operator has approved real calls
-(including any TypeSafe charges), use **two** separate configs with the matching
-`decision_model.provider` in each:
+After the operator has approved real calls (including any TypeSafe charges),
+run with either config or both. Repeat `--jev-config` to compare distinct Jev
+versions using separate files. Each file needs the matching provider:
 
 ```sh
 "$SEMANTICA_STORY_PYTHON" tests/semantica-story-memory/decision_benchmark.py \
@@ -83,8 +86,9 @@ Once both providers are running and the operator has approved real calls
   --run-live > decision-benchmark.json
 ```
 
-This performs six requests per provider on the exact same labeled Chinese
-fixture. It reports answered and misclassified classifications, false
+This performs six requests per provider/model on the exact same labeled Chinese
+fixture. Requested and confirmed model IDs are reported; mismatched versions
+are counted as unavailable. It reports answered and misclassified classifications, false
 confirmations, conflicts and conflict errors, abstentions, hard subprocess
 timeouts and unavailable results (including upstream timeout/transport
 failures), and P50 wall time for completed requests. Timing includes worker

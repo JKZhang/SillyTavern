@@ -9,6 +9,8 @@ import sys
 import time
 
 import yaml
+from semantica.context import DecisionModelClient
+from semantica.utils.exceptions import ConfigurationError
 
 HERE = Path(__file__).resolve().parent
 WORKER = HERE.parents[1] / "plugins/semantica-story-memory/decision.py"
@@ -25,8 +27,8 @@ def config(path, expected):
         settings = yaml.safe_load(contents)["decision_model"]
         if settings["provider"] != expected:
             raise ValueError
-        return file
-    except (OSError, UnicodeError, ValueError, TypeError, KeyError, yaml.YAMLError):
+        return file, DecisionModelClient.from_config({"decision_model": settings}).model
+    except (OSError, UnicodeError, ValueError, TypeError, KeyError, yaml.YAMLError, ConfigurationError):
         raise ValueError(f"Provide a readable YAML config for {expected} with the matching provider.") from None
 
 
@@ -47,12 +49,18 @@ def advise(path, evidence):
         return {"status": "unavailable"}
 
 
-def benchmark(path, provider, fixtures, invoke=advise):
+def benchmark(path, provider, fixtures, invoke=advise, *, requested_model=None):
+    observed = set()
     rows = []
     for case in fixtures:
         started = time.monotonic()
         answer = invoke(path, case["evidence"])
         status = answer.get("status")
+        model = answer.get("model")
+        if status in {"ok", "abstain"} and requested_model is not None and model != requested_model:
+            answer, status = {}, "unavailable"
+        elif status in {"ok", "abstain"} and requested_model is not None:
+            observed.add(model)
         cls = answer.get("classification")
         conflict = answer.get("conflict")
         if cls not in {"confirmed", "claim", "speculation"}:
@@ -71,7 +79,8 @@ def benchmark(path, provider, fixtures, invoke=advise):
     conflict_completed = [r for r in completed if r["expected_conflict"] is not None]
     conflict_decided = [r for r in conflict_completed if r["conflict"] in {"yes", "no"}]
     return {
-        "provider": provider, "fixture_count": len(rows), "completed": len(completed),
+        "provider": provider, "requested_model": requested_model, "observed_models": sorted(observed),
+        "fixture_count": len(rows), "completed": len(completed),
         "classification_answers": len(classified),
         "classification_misclassifications": sum(r["classification"] != r["expected_classification"] for r in classified),
         "false_confirmations": sum(r["classification"] == "confirmed" and r["expected_classification"] != "confirmed"
@@ -89,21 +98,28 @@ def benchmark(path, provider, fixtures, invoke=advise):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--jev-config", required=True)
-    parser.add_argument("--aix-config", required=True)
+    parser.add_argument("--jev-config", action="append", default=[], help="Jev config; repeat for another version")
+    parser.add_argument("--aix-config", help="Optional aiXdecision config")
     parser.add_argument("--run-live", required=True, action="store_true",
                         help="authorize six real requests per provider (may incur charges)")
     args = parser.parse_args(argv)
+    if not args.jev_config and not args.aix_config:
+        parser.error("provide at least one --jev-config or --aix-config")
     try:
-        providers = [(provider, config(path, provider)) for provider, path in
-                     (("jev", args.jev_config), ("aixdecision", args.aix_config))]
+        profiles = [("jev", path) for path in args.jev_config]
+        if args.aix_config:
+            profiles.append(("aixdecision", args.aix_config))
+        providers = [(provider, *config(path, provider)) for provider, path in profiles]
+        if len({(provider, model) for provider, _, model in providers}) != len(providers):
+            raise ValueError("Each requested provider/model pair must be unique.")
     except ValueError as exc:
         parser.error(str(exc))
 
     fixtures = json.loads(FIXTURES.read_text(encoding="utf-8"))
-    runs = [benchmark(path, provider, fixtures) for provider, path in providers]
+    runs = [benchmark(path, provider, fixtures, requested_model=model)
+            for provider, path, model in providers]
     print(json.dumps({
-        "scope": "Six synthetic Chinese fixture cases per provider, not a quality claim.",
+        "scope": "Six synthetic Chinese fixture cases per provider/model, not a quality claim.",
         "timing": "Completed end-to-end subprocess wall time, not provider inference time.",
         "timeouts": "timeout is the hard 10s child limit; provider errors and internal timeouts are unavailable.",
         "providers": runs,

@@ -13,7 +13,7 @@ VENV = SANDBOX / "python"
 PYTHON = VENV / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 CONFIG = SANDBOX / "config.yaml"
 DATA = SANDBOX / "data"
-SEMANTICA = "semantica @ git+https://github.com/JKZhang/semantica.git@0d58c805f11a679108edbe52ce32da87aff66baa"
+SEMANTICA = "semantica @ git+https://github.com/JKZhang/semantica.git@f847ce8e81813e96b15ed56e1f14fab6b52a859d"
 
 
 def command(args, env=None):
@@ -83,7 +83,7 @@ def main():
         command([npm(), "ci"])
         if not PYTHON.is_file():
             command([sys.executable, "-m", "venv", str(VENV)])
-        command([str(PYTHON), "-m", "pip", "install", SEMANTICA])
+        command([str(PYTHON), "-m", "pip", "install", "--force-reinstall", SEMANTICA])
         ensure_config()
     if not PYTHON.is_file():
         raise ValueError("No isolated Python environment. Run --install first.")

@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import requests
 
-from decision_benchmark import benchmark
+from decision_benchmark import benchmark, main as benchmark_main
 from semantica.context import decision_model_client
 from semantica.context.decision_model_client import DecisionModelError
 
@@ -45,10 +45,10 @@ def answers(wire, aix):
 
 
 class DecisionAdvisory(TestCase):
-    def check_cases(self, config, provider):
+    def check_cases(self, config, provider, model):
         for payload, classification, conflict in CASES:
             with self.subTest(provider=provider, quote=payload["quote"]):
-                expected = {"status": "abstain" if classification == "uncertain" else "ok", "provider": provider}
+                expected = {"status": "abstain" if classification == "uncertain" else "ok", "provider": provider, "model": model}
                 if classification != "uncertain":
                     expected["classification"] = classification
                 if conflict:
@@ -64,7 +64,6 @@ class DecisionAdvisory(TestCase):
     def test_jev_native_contract_mock_transport(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "semantica.yaml"
-            config.write_text("decision_model:\n  provider: jev\n  timeout_seconds: 2\n  jev:\n    api_key_env: STORY_TEST_JEV_KEY\n")
             calls = []
 
             def mock(method, url, **kwargs):
@@ -80,10 +79,16 @@ class DecisionAdvisory(TestCase):
             with patch.dict("os.environ", STORY_TEST_JEV_KEY="fake-test-key"), patch.object(
                 decision_model_client, "request_with_ssrf_guard", side_effect=mock
             ):
-                self.check_cases(str(config), "jev")
-                report = benchmark(str(config), "jev", FIXTURES, invoke=lambda path, evidence: MODULE.advisory(evidence, path))
-            self.assertEqual(len(calls), 2 * len(CASES))
-            self.assert_contract_metrics(report)
+                for setting, model in (("", "jev-1.14.0"), ("    model: jev-1.16.0\n", "jev-1.16.0")):
+                    config.write_text("decision_model:\n  provider: jev\n  timeout_seconds: 2\n"
+                                      "  jev:\n    api_key_env: STORY_TEST_JEV_KEY\n" + setting)
+                    calls.clear()
+                    self.check_cases(str(config), "jev", model)
+                    report = benchmark(str(config), "jev", FIXTURES,
+                                       invoke=lambda path, evidence: MODULE.advisory(evidence, path), requested_model=model)
+                    self.assertEqual([wire["model"] for wire in calls], [model] * (2 * len(CASES)))
+                    self.assertEqual(report["observed_models"], [model])
+                    self.assert_contract_metrics(report)
 
     def test_aix_native_contract_real_loopback(self):
         calls = []
@@ -109,7 +114,7 @@ class DecisionAdvisory(TestCase):
                 config = Path(directory) / "semantica.yaml"
                 config.write_text("decision_model:\n  provider: aixdecision\n  timeout_seconds: 2\n  aixdecision:\n"
                                   f"    endpoint: http://127.0.0.1:{server.server_port}/v1/decisions\n")
-                self.check_cases(str(config), "aixdecision")
+                self.check_cases(str(config), "aixdecision", "aiXdecision-261115")
                 report = benchmark(str(config), "aixdecision", FIXTURES, invoke=lambda path, evidence: MODULE.advisory(evidence, path))
                 self.assert_contract_metrics(report)
             finally:
@@ -130,6 +135,29 @@ class DecisionAdvisory(TestCase):
         self.assertEqual(report["unavailable"], 0)
         self.assertIsNotNone(report["completed_p50_ms"])
 
+    def test_benchmark_can_run_jev_alone_and_reports_exact_version(self):
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "jev.yaml"
+            config.write_text("decision_model:\n  provider: jev\n  jev:\n    model: jev-1.16.0\n")
+            output = StringIO()
+            with patch("sys.stdout", output), patch("decision_benchmark.subprocess.run") as run:
+                run.return_value.stdout = json.dumps({"status": "abstain", "model": "jev-1.16.0"})
+                self.assertEqual(benchmark_main(["--jev-config", str(config), "--run-live"]), 0)
+                self.assertEqual(run.call_count, len(CASES))
+            provider, = json.loads(output.getvalue())["providers"]
+            self.assertEqual(provider["requested_model"], "jev-1.16.0")
+            self.assertEqual(provider["observed_models"], ["jev-1.16.0"])
+            self.assertEqual(provider["classification_abstentions"], len(CASES))
+
+    def test_benchmark_counts_wrong_version_as_unavailable(self):
+        report = benchmark("not-used", "jev", FIXTURES, requested_model="jev-1.16.0",
+                           invoke=lambda *_: {"status": "ok", "model": "jev-1.14.0", "classification": "confirmed"})
+        self.assertEqual(report["completed"], 0)
+        self.assertEqual(report["observed_models"], [])
+        self.assertEqual(report["unavailable"], len(CASES))
+
     def test_failure_and_weak_judgment(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "semantica.yaml"
@@ -141,7 +169,7 @@ class DecisionAdvisory(TestCase):
                                                         probabilities={"confirmed": 0.55})
             with patch.object(decision_model_client.DecisionModelClient, "judge", return_value=
                               decision_model_client.DecisionJudgment("aixdecision", "fixture", {"classification": weak})):
-                self.assertEqual(MODULE.advisory(CASES[0][0], str(config)), {"status": "abstain", "provider": "aixdecision"})
+                self.assertEqual(MODULE.advisory(CASES[0][0], str(config)), {"status": "abstain", "provider": "aixdecision", "model": "fixture"})
 
 
 if __name__ == "__main__":

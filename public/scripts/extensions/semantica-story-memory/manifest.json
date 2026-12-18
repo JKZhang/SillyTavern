@@ -4,6 +4,6 @@
     "requires": [],
     "generate_interceptor": "semanticaStoryMemoryIntercept",
     "js": "index.js",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "hooks": { "activate": "init", "disable": "dispose" }
 }
